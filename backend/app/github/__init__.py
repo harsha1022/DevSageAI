@@ -1,0 +1,1 @@
+"""GitHub public repository integration."""
