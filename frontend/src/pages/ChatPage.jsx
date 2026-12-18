@@ -20,9 +20,16 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { formatTextWithCitations, mapMonacoLanguage } from "@/lib/citations";
+import {
+  formatLanguageLabel,
+  formatSymbolLabel,
+  formatTextWithCitations,
+  getRepoUsedLanguages,
+  getRepoUsedSymbolTypes,
+  mapMonacoLanguage,
+} from "@/lib/citations";
 import { deleteConversation, getConversation, listConversations, streamChat } from "@/services/chat";
-import { getIndexedFileContent, listRepositories } from "@/services/repositories";
+import { getIndexedFileContent, listIndexedFiles, listRepositories } from "@/services/repositories";
 import { useThemeStore } from "@/store/useThemeStore";
 
 export function ChatPage() {
@@ -61,6 +68,28 @@ export function ChatPage() {
   const activeRepoId =
     routeRepoId || indexedRepos[0]?.repo_id || reposQuery.data?.items[0]?.repo_id || "";
   const activeRepo = reposQuery.data?.items.find((item) => item.repo_id === activeRepoId);
+
+  const filesQuery = useQuery({
+    queryKey: ["repo-files-all", activeRepoId],
+    queryFn: () => listIndexedFiles(activeRepoId),
+    enabled: Boolean(activeRepoId && activeRepo?.current_commit_sha),
+  });
+
+  const usedLanguages = getRepoUsedLanguages(activeRepo, filesQuery.data);
+  const usedSymbolTypes = getRepoUsedSymbolTypes(filesQuery.data);
+
+  useEffect(() => {
+    setFilters((prev) => {
+      const nextLang =
+        prev.language && !usedLanguages.includes(prev.language) ? "" : prev.language;
+      const nextSym =
+        prev.symbol_type && usedSymbolTypes.length > 0 && !usedSymbolTypes.includes(prev.symbol_type)
+          ? ""
+          : prev.symbol_type;
+      if (nextLang === prev.language && nextSym === prev.symbol_type) return prev;
+      return { ...prev, language: nextLang, symbol_type: nextSym };
+    });
+  }, [activeRepoId, usedLanguages, usedSymbolTypes]);
 
   const conversationsQuery = useQuery({
     queryKey: ["conversations", activeRepoId],
@@ -328,10 +357,11 @@ export function ChatPage() {
                   className="w-full rounded border border-input bg-card px-2 py-1 text-xs"
                 >
                   <option value="">All languages</option>
-                  <option value="python">Python</option>
-                  <option value="typescript">TypeScript</option>
-                  <option value="javascript">JavaScript</option>
-                  <option value="java">Java</option>
+                  {usedLanguages.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {formatLanguageLabel(lang)}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -346,10 +376,14 @@ export function ChatPage() {
                   className="w-full rounded border border-input bg-card px-2 py-1 text-xs"
                 >
                   <option value="">All symbols</option>
-                  <option value="function">Function</option>
-                  <option value="method">Method</option>
-                  <option value="class">Class</option>
-                  <option value="interface">Interface</option>
+                  {(usedSymbolTypes.length > 0
+                    ? usedSymbolTypes
+                    : ["function", "method", "class"]
+                  ).map((symType) => (
+                    <option key={symType} value={symType}>
+                      {formatSymbolLabel(symType)}
+                    </option>
+                  ))}
                 </select>
               </div>
 

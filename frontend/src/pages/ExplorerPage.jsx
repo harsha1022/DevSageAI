@@ -7,7 +7,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { mapMonacoLanguage } from "@/lib/citations";
+import { formatLanguageLabel, getRepoUsedLanguages, mapMonacoLanguage } from "@/lib/citations";
 import {
   getIndexedFileContent,
   listIndexedFiles,
@@ -33,23 +33,38 @@ export function ExplorerPage() {
   const activeRepoId = routeRepoId || reposQuery.data?.items[0]?.repo_id || "";
   const activeRepo = reposQuery.data?.items.find((item) => item.repo_id === activeRepoId);
 
-  const filesQuery = useQuery({
-    queryKey: ["repo-files", activeRepoId, languageFilter],
-    queryFn: () => listIndexedFiles(activeRepoId, languageFilter || undefined),
+  const allFilesQuery = useQuery({
+    queryKey: ["repo-files-all", activeRepoId],
+    queryFn: () => listIndexedFiles(activeRepoId),
     enabled: Boolean(activeRepoId),
   });
 
+  const usedLanguages = getRepoUsedLanguages(activeRepo, allFilesQuery.data);
+  const filteredFiles = (allFilesQuery.data ?? []).filter(
+    (f) => !languageFilter || f.language === languageFilter,
+  );
+  const filesQuery = {
+    isLoading: allFilesQuery.isLoading,
+    data: filteredFiles,
+  };
+
   useEffect(() => {
-    const firstFile = filesQuery.data?.[0]?.file_path ?? null;
-    if (filesQuery.data && filesQuery.data.length > 0) {
-      if (!selectedFilePath || !filesQuery.data.some((f) => f.file_path === selectedFilePath)) {
+    if (languageFilter && !usedLanguages.includes(languageFilter)) {
+      setLanguageFilter("");
+    }
+  }, [activeRepoId, languageFilter, usedLanguages]);
+
+  useEffect(() => {
+    const firstFile = filteredFiles[0]?.file_path ?? null;
+    if (filteredFiles.length > 0) {
+      if (!selectedFilePath || !filteredFiles.some((f) => f.file_path === selectedFilePath)) {
         setSelectedFilePath(firstFile);
         setActiveLineRange(null);
       }
     } else {
       setSelectedFilePath(null);
     }
-  }, [filesQuery.data, selectedFilePath]);
+  }, [filteredFiles, selectedFilePath]);
 
   const fileContentQuery = useQuery({
     queryKey: ["repo-file-content", activeRepoId, selectedFilePath],
@@ -121,15 +136,15 @@ export function ExplorerPage() {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          {["", "python", "typescript", "javascript", "java"].map((lang) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {["", ...usedLanguages].map((lang) => (
             <Button
               key={lang || "all"}
               size="sm"
               variant={languageFilter === lang ? "default" : "outline"}
               onClick={() => setLanguageFilter(lang)}
             >
-              {lang || "All"}
+              {lang ? formatLanguageLabel(lang) : "All"}
             </Button>
           ))}
         </div>

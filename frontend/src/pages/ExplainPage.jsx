@@ -17,7 +17,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { formatTextWithCitations, mapMonacoLanguage } from "@/lib/citations";
+import { StructuredSectionContent, mapMonacoLanguage } from "@/lib/citations";
 import {
   explainRepository,
   getIndexedFileContent,
@@ -271,23 +271,48 @@ export function ExplainPage() {
           <div className="space-y-4 lg:col-span-7">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>
-                Explained commit <code className="font-mono">{explanation.commit_sha.slice(0, 7)}</code>
+                Explained commit{" "}
+                <code className="font-mono">{explanation.commit_sha.slice(0, 7)}</code>
               </span>
               <span>
                 {explanation.provider} · {explanation.model}
               </span>
             </div>
 
-            {explanation.sections.map((section) => (
-              <Card key={section.key}>
+            <div className="flex flex-wrap gap-1.5 rounded-md border bg-card/60 p-2">
+              {explanation.sections.map((section, idx) => (
+                <a
+                  key={`nav-${section.key}`}
+                  href={`#section-${section.key}`}
+                  className="rounded px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  {idx + 1}. {section.title}
+                </a>
+              ))}
+            </div>
+
+            {explanation.sections.map((section, idx) => (
+              <Card key={section.key} id={`section-${section.key}`}>
                 <CardHeader className="pb-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="text-base">{section.title}</CardTitle>
-                    {section.rejected_citations_count > 0 && (
-                      <Badge variant="warning" className="text-[11px]">
-                        {section.rejected_citations_count} unverified ref stripped
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        Step {idx + 1}
                       </Badge>
-                    )}
+                      <CardTitle className="text-base">{section.title}</CardTitle>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {section.citations.length > 0 && (
+                        <Badge variant="outline" className="font-mono text-[11px]">
+                          {section.citations.length} citations
+                        </Badge>
+                      )}
+                      {section.rejected_citations_count > 0 && (
+                        <Badge variant="warning" className="text-[11px]">
+                          {section.rejected_citations_count} unverified stripped
+                        </Badge>
+                      )}
+                    </div>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-3 text-sm">
@@ -295,9 +320,12 @@ export function ExplainPage() {
                     <MermaidDiagram chart={section.mermaid_diagram} theme={theme} />
                   )}
 
-                  <div className="whitespace-pre-wrap leading-relaxed">
-                    {formatTextWithCitations(section.content, section.citations, setSelectedSource)}
-                  </div>
+                  <StructuredSectionContent
+                    content={section.content}
+                    citations={section.citations}
+                    onSelectCitation={setSelectedSource}
+                    stripMermaid={Boolean(section.mermaid_diagram)}
+                  />
 
                   {section.citations.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 border-t pt-2">

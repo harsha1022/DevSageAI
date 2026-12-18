@@ -284,7 +284,7 @@ describe("Repo Explainer Application", () => {
         {
           key: "overview",
           title: "Overview",
-          content: "Auth helper repo [README.md:1-3].",
+          content: "### Purpose & Problem Solved\n- Auth helper repo [README.md:1-3].",
           mermaid_diagram: null,
           citations: [
             {
@@ -388,6 +388,7 @@ describe("Repo Explainer Application", () => {
     await user.click(generateBtn);
 
     expect(await screen.findByText("Overview")).toBeInTheDocument();
+    expect(screen.getByText("Purpose & Problem Solved")).toBeInTheDocument();
     expect(screen.getByText("Tech Stack")).toBeInTheDocument();
     expect(screen.getByText("Architecture")).toBeInTheDocument();
     expect(screen.getByText("Workflows")).toBeInTheDocument();
@@ -498,6 +499,32 @@ describe("Repo Explainer Application", () => {
             }),
           };
         }
+        if (url.includes("/files")) {
+          return {
+            ok: true,
+            json: async () => [
+              {
+                file_path: "python_app/auth.py",
+                language: "python",
+                line_count: 25,
+                content_hash: "h1",
+                imports: [],
+                symbols: [
+                  {
+                    name: "sign_token",
+                    symbol_type: "method",
+                    parent_symbol: "AuthManager",
+                    start_line: 13,
+                    end_line: 19,
+                  },
+                ],
+                file_kind: "source",
+                is_test: false,
+                last_indexed: "2026-12-11T13:00:00Z",
+              },
+            ],
+          };
+        }
         if (url.includes("/repositories")) {
           return {
             ok: true,
@@ -510,6 +537,12 @@ describe("Repo Explainer Application", () => {
 
     const user = userEvent.setup();
     renderApp("/chat/repo-1");
+
+    const langSelect = await screen.findByLabelText(/^language$/i);
+    await waitFor(() => {
+      const options = Array.from(langSelect.querySelectorAll("option")).map((o) => o.textContent);
+      expect(options).toEqual(["All languages", "Python"]);
+    });
 
     const input = await screen.findByLabelText(/ask a question about the repository/i);
     await user.type(input, "How are tokens signed?");

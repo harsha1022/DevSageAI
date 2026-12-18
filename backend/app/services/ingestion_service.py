@@ -1,5 +1,6 @@
 """Repository ingestion pipeline orchestrating discovery, AST parsing, chunking, and storage."""
 
+import asyncio
 import tempfile
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -9,7 +10,7 @@ from uuid import uuid4
 
 from app.chunker.code_chunker import build_code_chunks
 from app.core.config import Settings
-from app.core.exceptions import DevSageError
+from app.core.exceptions import DevSageError, ExternalServiceError
 from app.core.logging import get_logger
 from app.embeddings.provider import EmbeddingProvider, get_embedding_provider
 from app.github.client import GitHubPublicClient, parse_github_repo_url
@@ -283,6 +284,7 @@ class IngestionService:
                 chunk_docs.append(doc)
 
         embeddings_generated = 0
+        embedding_warning: str | None = None
         if newly_parsed_docs and self._embedder.is_configured:
             if job_id:
                 await self._job_repo.update_job(
@@ -291,14 +293,31 @@ class IngestionService:
                     progress=78,
                     message=f"Generating embeddings for {len(newly_parsed_docs)} chunks",
                 )
-            embed_inputs = [
-                f"{d['filePath']} | {d['symbolType']} {d['symbolName']}\n{d['content']}"
-                for d in newly_parsed_docs
-            ]
-            vectors = await self._embedder.embed_texts(embed_inputs)
-            for doc, vector in zip(newly_parsed_docs, vectors, strict=True):
-                doc["embedding"] = vector
-            embeddings_generated = len(vectors)
+            batch_size = max(1, self._settings.embedding_batch_size)
+            for start in range(0, len(newly_parsed_docs), batch_size):
+                batch_docs = newly_parsed_docs[start : start + batch_size]
+                embed_inputs = [
+                    f"{d['filePath']} | {d['symbolType']} {d['symbolName']}\n{d['content']}"
+                    for d in batch_docs
+                ]
+                try:
+                    vectors = await self._embedder.embed_texts(embed_inputs)
+                except ExternalServiceError as exc:
+                    embedding_warning = exc.message
+                    logger.warning(
+                        "Embeddings skipped/stopped for repo=%s after %d/%d chunks (%s); "
+                        "saving parsed files and chunks for keyword search",
+                        repo_id,
+                        embeddings_generated,
+                        len(newly_parsed_docs),
+                        exc.message,
+                    )
+                    break
+                for doc, vector in zip(batch_docs, vectors, strict=True):
+                    doc["embedding"] = vector
+                embeddings_generated += len(vectors)
+                if start + batch_size < len(newly_parsed_docs):
+                    await asyncio.sleep(1.0)
 
         if job_id:
             await self._job_repo.update_job(
@@ -331,6 +350,11 @@ class IngestionService:
             f"Indexed {len(file_docs)} files ({parsed_count} parsed, {reused_count} reused) "
             f"into {len(chunk_docs)} chunks"
         )
+        if embedding_warning:
+            summary += (
+                f" ({embeddings_generated} embedded; remaining use keyword search — "
+                f"{embedding_warning})"
+            )
         if job_id:
             await self._job_repo.update_job(
                 job_id,

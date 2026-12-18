@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from app.core.config import Settings
+from app.core.exceptions import ExternalServiceError
 from app.core.logging import get_logger
 from app.embeddings.provider import EmbeddingProvider
 from app.repositories.chunk_repository import ChunkRepository, tokenize_code_query
@@ -52,15 +53,21 @@ class HybridRetriever:
 
         vector_hits: list[tuple[dict[str, Any], float]] = []
         if self._embedder.is_configured:
-            query_vector = await self._embedder.embed_query(query)
-            vector_hits = await self._chunk_repo.vector_search_chunks(
-                repo_id=repo_id,
-                commit_sha=commit_sha,
-                query_vector=query_vector,
-                filters=active_filters,
-                limit=candidate_limit,
-                index_name=self._settings.mongodb_vector_index_name,
-            )
+            try:
+                query_vector = await self._embedder.embed_query(query)
+                vector_hits = await self._chunk_repo.vector_search_chunks(
+                    repo_id=repo_id,
+                    commit_sha=commit_sha,
+                    query_vector=query_vector,
+                    filters=active_filters,
+                    limit=candidate_limit,
+                    index_name=self._settings.mongodb_vector_index_name,
+                )
+            except ExternalServiceError as exc:
+                logger.warning(
+                    "Embedding query unavailable (%s); falling back to keyword search",
+                    exc.message,
+                )
         else:
             logger.info("Embedding provider unconfigured; running keyword-only retrieval")
 

@@ -24,6 +24,19 @@ def raise_for_provider_status(status_code: int, provider_label: str) -> None:
         raise ExternalServiceError(f"{provider_label} API returned status {status_code}")
 
 
+def _retry_delay_seconds(response: httpx.Response, attempt: int) -> float:
+    """Compute backoff delay, honoring Retry-After headers when rate-limited."""
+    retry_after = response.headers.get("retry-after") if hasattr(response, "headers") else None
+    if retry_after:
+        try:
+            return max(0.5, min(30.0, float(retry_after)))
+        except ValueError:
+            pass
+    if response.status_code == 429:
+        return float(min(15.0, 2.0 * (2**attempt)))
+    return float(0.5 * (2**attempt))
+
+
 async def post_json_with_retry(
     *,
     url: str,
@@ -55,7 +68,7 @@ async def post_json_with_retry(
             ) from exc
 
         if response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
-            await asyncio.sleep(0.5 * (2**attempt))
+            await asyncio.sleep(_retry_delay_seconds(response, attempt))
             continue
 
         raise_for_provider_status(response.status_code, provider_label)

@@ -247,3 +247,69 @@ async def test_ingestion_stores_readme_and_manifests_in_file_metadata(tmp_path: 
     assert "# Demo" in file_map["README.md"]["content"]
     assert file_map["requirements.txt"]["fileKind"] == "manifest"
     assert file_map["main.py"]["fileKind"] == "source"
+
+
+async def test_ingestion_completes_when_embeddings_hit_rate_limit(tmp_path: Path) -> None:
+    """Rate limits during embedding still persist all parsed files and chunks cleanly."""
+    from app.core.exceptions import ExternalServiceError
+    from app.embeddings.provider import EmbeddingProvider
+
+    class FlakyRateLimitEmbedder(EmbeddingProvider):
+        provider_name = "gemini"
+        model_name = "gemini-embedding-001"
+        calls = 0
+
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            if self.calls == 1:
+                return [[0.1, 0.2] for _ in texts]
+            raise ExternalServiceError(
+                "Gemini API rate limit reached; retry shortly",
+                status_code=503,
+            )
+
+    db = InMemoryDatabase()
+    settings = Settings(embedding_batch_size=1)
+    repo_repo = RepoRepository(db)  # type: ignore[arg-type]
+    chunk_repo = ChunkRepository(db)  # type: ignore[arg-type]
+    job_repo = JobRepository(db)  # type: ignore[arg-type]
+
+    repo_doc = await repo_repo.create_repository(
+        owner_id="owner-1",
+        repo_name="tour",
+        full_name="octocat/tour",
+        description=None,
+        default_branch="main",
+        selected_branch="main",
+    )
+    repo_id = str(repo_doc["repoId"])
+
+    (tmp_path / "a.py").write_text("def first() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def second() -> int:\n    return 2\n", encoding="utf-8")
+
+    service = IngestionService(
+        repo_repo=repo_repo,
+        chunk_repo=chunk_repo,
+        job_repo=job_repo,
+        github_client=GitHubPublicClient(settings),
+        settings=settings,
+        embedding_provider=FlakyRateLimitEmbedder(),
+    )
+    with patch("app.services.ingestion_service.asyncio.sleep", new=AsyncMock()):
+        summary = await service.index_directory(
+            repo_id=repo_id,
+            job_id=None,
+            root_dir=tmp_path,
+            commit_sha="sha_rl",
+        )
+
+    assert summary["status"] == "completed"
+    assert summary["file_count"] == 2
+    assert summary["chunk_count"] == 2
+    assert summary["embeddings_generated"] == 1
+    chunks = await chunk_repo.get_chunks_by_commit(repo_id, "sha_rl")
+    assert sum(1 for c in chunks if c["embedding"] is not None) == 1
