@@ -76,16 +76,14 @@ export function ChatPage() {
   });
 
   const usedLanguages = getRepoUsedLanguages(activeRepo, filesQuery.data);
-  const usedSymbolTypes = getRepoUsedSymbolTypes(filesQuery.data);
+  const usedSymbolTypes = getRepoUsedSymbolTypes(filesQuery.data, filters.language);
 
   useEffect(() => {
     setFilters((prev) => {
       const nextLang =
         prev.language && !usedLanguages.includes(prev.language) ? "" : prev.language;
       const nextSym =
-        prev.symbol_type && usedSymbolTypes.length > 0 && !usedSymbolTypes.includes(prev.symbol_type)
-          ? ""
-          : prev.symbol_type;
+        prev.symbol_type && !usedSymbolTypes.includes(prev.symbol_type) ? "" : prev.symbol_type;
       if (nextLang === prev.language && nextSym === prev.symbol_type) return prev;
       return { ...prev, language: nextLang, symbol_type: nextSym };
     });
@@ -376,7 +374,7 @@ export function ChatPage() {
                   className="w-full rounded border border-input bg-card px-2 py-1 text-xs"
                 >
                   <option value="">All symbols</option>
-                  {(usedSymbolTypes.length > 0
+                  {(usedSymbolTypes.length > 0 || filesQuery.data || filters.language
                     ? usedSymbolTypes
                     : ["function", "method", "class"]
                   ).map((symType) => (

@@ -166,3 +166,35 @@ async def test_citation_validator_accepts_valid_refs_and_strips_hallucinations()
     assert validated.rejected_count == 2
     assert "[unverified:nonexistent/secret.py]" in validated.answer
     assert "[unverified:python_app/auth.py:999-1050]" in validated.answer
+
+
+async def test_retriever_falls_back_to_commit_chunks_when_keywords_dont_match() -> None:
+    """When keyword search matches no tokens on a real commit, return representative chunks."""
+    class _UnconfiguredEmbedder(DeterministicTestEmbedder):
+        @property
+        def is_configured(self) -> bool:
+            return False
+
+    db = InMemoryDatabase()
+    chunk_repo, _ = await _index_sample_repo(db, repo_id="repo-1", commit_sha="sha-main")
+    retriever = HybridRetriever(
+        chunk_repo=chunk_repo,
+        embedding_provider=_UnconfiguredEmbedder(),
+        settings=Settings(retrieval_top_k=4),
+    )
+
+    chunks = await retriever.retrieve(
+        repo_id="repo-1",
+        commit_sha="sha-main",
+        query="completely_unmatched_phrase_xyz",
+    )
+    assert len(chunks) >= 1
+    assert all(c.file_path for c in chunks)
+
+    # Unindexed commit still strictly returns empty list
+    empty = await retriever.retrieve(
+        repo_id="repo-1",
+        commit_sha="sha-missing",
+        query="completely_unmatched_phrase_xyz",
+    )
+    assert empty == []

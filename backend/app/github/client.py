@@ -1,18 +1,25 @@
 """Safe public GitHub repository API client and archive fetcher."""
 
+import asyncio
 import io
 import re
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
 from app.core.config import Settings
 from app.core.exceptions import ExternalServiceError, NotFoundError, ValidationError
 from app.core.logging import get_logger
+from app.ingestion.discovery import (
+    IGNORED_DIRS,
+    classify_supported_file,
+    is_generated_filename,
+    is_sensitive_filename,
+)
 from app.schemas.repository import BranchInfo
 
 logger = get_logger(__name__)
@@ -28,6 +35,8 @@ _ALLOWED_ARCHIVE_HOSTS = {
     "codeload.github.com",
     "objects.githubusercontent.com",
 }
+_ALLOWED_RAW_HOSTS = {"raw.githubusercontent.com"}
+_MAX_TREE_FALLBACK_FILES = 400
 
 
 @dataclass(frozen=True)
@@ -101,6 +110,7 @@ class GitHubPublicClient:
         self._base_url = settings.github_api_base_url.rstrip("/")
         self._timeout = settings.github_request_timeout_seconds
         self._max_archive_bytes = settings.max_repo_archive_bytes
+        self._max_file_bytes = settings.max_file_bytes
         headers: dict[str, str] = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "DevSage-AI/0.1.0",
@@ -234,6 +244,7 @@ class GitHubPublicClient:
         url = f"{self._base_url}/repos/{owner}/{repo}/tarball/{ref}"
         buffer = io.BytesIO()
 
+        fallback_needed = False
         try:
             async with (
                 httpx.AsyncClient(
@@ -258,14 +269,37 @@ class GitHubPublicClient:
                         f"GitHub archive download failed with status {response.status_code}"
                     )
 
-                total_bytes = 0
-                async for chunk in response.aiter_bytes(chunk_size=65536):
-                    total_bytes += len(chunk)
-                    if total_bytes > self._max_archive_bytes:
-                        raise ValidationError(
-                            "Repository archive exceeds the maximum allowed size limit"
-                        )
-                    buffer.write(chunk)
+                content_length = response.headers.get("content-length")
+                if (
+                    content_length
+                    and content_length.isdigit()
+                    and int(content_length) > self._max_archive_bytes
+                ):
+                    logger.info(
+                        "Archive for %s/%s@%s (%s bytes) exceeds tarball limit; "
+                        "using filtered Git tree fallback",
+                        owner,
+                        repo,
+                        ref[:7],
+                        content_length,
+                    )
+                    fallback_needed = True
+                else:
+                    total_bytes = 0
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        total_bytes += len(chunk)
+                        if total_bytes > self._max_archive_bytes:
+                            logger.info(
+                                "Archive stream for %s/%s@%s exceeded %d bytes; "
+                                "using filtered Git tree fallback",
+                                owner,
+                                repo,
+                                ref[:7],
+                                self._max_archive_bytes,
+                            )
+                            fallback_needed = True
+                            break
+                        buffer.write(chunk)
         except httpx.TimeoutException as exc:
             raise ExternalServiceError(
                 "Timed out downloading repository from GitHub",
@@ -274,8 +308,70 @@ class GitHubPublicClient:
         except httpx.HTTPError as exc:
             raise ExternalServiceError(f"GitHub network error: {type(exc).__name__}") from exc
 
+        if fallback_needed:
+            return await self._download_via_git_tree(owner, repo, ref, dest_dir)
+
         buffer.seek(0)
         return _safe_extract_tarball(buffer, dest_dir)
+
+    async def _download_via_git_tree(
+        self,
+        owner: str,
+        repo: str,
+        ref: str,
+        dest_dir: Path,
+    ) -> Path:
+        """Fetch only supported, non-ignored files via Git Trees + raw URLs when tarball > limit."""
+        tree_url = f"{self._base_url}/repos/{owner}/{repo}/git/trees/{ref}?recursive=1"
+        tree_data = await self._get_json(
+            tree_url,
+            not_found_message=f"Git tree not found for '{owner}/{repo}@{ref}'",
+        )
+        raw_entries = tree_data.get("tree", []) if isinstance(tree_data, dict) else []
+        candidates = _filter_tree_blob_paths(
+            raw_entries,
+            max_file_bytes=self._max_file_bytes,
+            limit=_MAX_TREE_FALLBACK_FILES,
+        )
+
+        if not candidates and isinstance(tree_data, dict) and bool(tree_data.get("truncated")):
+            raise ValidationError("Repository archive exceeds the maximum allowed size limit")
+
+        dest_root = dest_dir.resolve()
+        semaphore = asyncio.Semaphore(8)
+
+        async def _fetch_one(client: httpx.AsyncClient, rel_path: str) -> None:
+            encoded = quote(rel_path, safe="/")
+            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{encoded}"
+            async with semaphore:
+                response = await client.get(raw_url)
+            final_host = (response.url.host or "").lower()
+            if final_host not in (_ALLOWED_RAW_HOSTS | _ALLOWED_ARCHIVE_HOSTS):
+                raise ExternalServiceError("Blocked unexpected raw file redirect host")
+            if response.status_code != 200 or len(response.content) > self._max_file_bytes:
+                return
+            target_path = (dest_root / rel_path).resolve()
+            if dest_root != target_path and dest_root not in target_path.parents:
+                raise ValidationError("Unsafe path detected in repository tree")
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(response.content)
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout, read=45.0),
+                follow_redirects=True,
+                headers={"User-Agent": self._headers["User-Agent"]},
+            ) as raw_client:
+                await asyncio.gather(*(_fetch_one(raw_client, path) for path in candidates))
+        except httpx.TimeoutException as exc:
+            raise ExternalServiceError(
+                "Timed out downloading repository files from GitHub",
+                status_code=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ExternalServiceError(f"GitHub network error: {type(exc).__name__}") from exc
+
+        return dest_root
 
     async def _get_json(self, url: str, *, not_found_message: str) -> Any:
         try:
@@ -338,3 +434,41 @@ def _safe_extract_tarball(archive_stream: io.BytesIO, dest_dir: Path) -> Path:
         if candidate.is_dir():
             return candidate
     return dest_root
+
+
+def _filter_tree_blob_paths(
+    tree_entries: Any,
+    *,
+    max_file_bytes: int,
+    limit: int,
+) -> list[str]:
+    """Filter Git tree entries to safe, supported, non-ignored files within `max_file_bytes`."""
+    if not isinstance(tree_entries, list):
+        return []
+
+    prioritized: list[tuple[int, int, str]] = []
+    for item in tree_entries:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        rel_path = str(item.get("path", "")).strip("/")
+        if not rel_path or "\\" in rel_path:
+            continue
+        parts = rel_path.split("/")
+        if ".." in parts or any(part in IGNORED_DIRS for part in parts[:-1]):
+            continue
+        filename = parts[-1]
+        if is_sensitive_filename(filename) or is_generated_filename(filename):
+            continue
+        classified = classify_supported_file(filename)
+        if classified is None:
+            continue
+        blob_size = item.get("size")
+        if isinstance(blob_size, int) and blob_size > max_file_bytes:
+            continue
+
+        _lang, file_kind = classified
+        kind_rank = 0 if file_kind in {"readme", "manifest"} else 1
+        prioritized.append((kind_rank, len(parts), rel_path))
+
+    prioritized.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return [entry[2] for entry in prioritized[:limit]]

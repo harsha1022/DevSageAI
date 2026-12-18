@@ -26,6 +26,23 @@ import {
 } from "@/services/repositories";
 import { useThemeStore } from "@/store/useThemeStore";
 
+function sanitizeMermaidChart(chart) {
+  if (!chart) return "";
+  // Quote unquoted edge labels like -->|Calls make_prediction()| so parentheses don't fail parsing
+  return chart
+    .replace(/\r/g, "")
+    .replace(/(-->|-\.->|==>)\s*\|([^|"\n][^|\n]*?)\|/g, (_m, arrow, label) => {
+      const cleaned = label.trim().replace(/"/g, "'");
+      return `${arrow}|"${cleaned}"|`;
+    });
+}
+
+function removeStrayMermaidErrors(renderId) {
+  if (typeof document === "undefined") return;
+  document.getElementById(`dmermaid_${renderId}`)?.remove();
+  document.querySelectorAll('[id^="dmermaid"]').forEach((el) => el.remove());
+}
+
 function MermaidDiagram({ chart, theme }) {
   const renderId = useId().replace(/:/g, "_");
   const [svg, setSvg] = useState("");
@@ -37,17 +54,25 @@ function MermaidDiagram({ chart, theme }) {
     setSvg("");
 
     async function renderChart() {
+      const preparedChart = sanitizeMermaidChart(chart);
       try {
         mermaid.initialize({
           startOnLoad: false,
           theme: theme === "dark" ? "dark" : "default",
           securityLevel: "strict",
+          suppressErrorRendering: true,
         });
-        const result = await mermaid.render(`mermaid_${renderId}`, chart);
+        const result = await mermaid.render(`mermaid_${renderId}`, preparedChart);
+        removeStrayMermaidErrors(renderId);
         if (active && result?.svg) {
-          setSvg(result.svg);
+          if (result.svg.includes("Syntax error in text")) {
+            setRenderFailed(true);
+          } else {
+            setSvg(result.svg);
+          }
         }
       } catch {
+        removeStrayMermaidErrors(renderId);
         if (active) {
           setRenderFailed(true);
         }
@@ -59,6 +84,7 @@ function MermaidDiagram({ chart, theme }) {
     }
     return () => {
       active = false;
+      removeStrayMermaidErrors(renderId);
     };
   }, [chart, renderId, theme]);
 
@@ -72,12 +98,14 @@ function MermaidDiagram({ chart, theme }) {
   }
 
   return (
-    <pre
-      data-testid="mermaid-fallback"
-      className="overflow-x-auto rounded-md border bg-secondary/40 p-3 font-mono text-xs"
-    >
-      {chart}
-    </pre>
+    <div data-testid="mermaid-fallback" className="space-y-1.5">
+      <p className="text-xs text-muted-foreground">
+        Diagram preview unavailable; showing Mermaid source:
+      </p>
+      <pre className="overflow-x-auto rounded-md border bg-secondary/40 p-3 font-mono text-xs">
+        {chart}
+      </pre>
+    </div>
   );
 }
 

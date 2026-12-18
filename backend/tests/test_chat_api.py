@@ -239,3 +239,39 @@ async def test_chat_without_llm_key_returns_503() -> None:
             headers=headers,
         )
         assert resp.status_code == 503
+
+
+async def test_chat_sync_relaxes_incompatible_filters_to_retrieve_evidence(
+    chat_ctx: tuple[AsyncClient, InMemoryDatabase],
+) -> None:
+    """Incompatible filters broaden gracefully instead of failing with 0 hits."""
+    client, db = chat_ctx
+    headers, repo_id = await _setup_user_and_indexed_repo(
+        client, db, email="filter.fallback@example.com"
+    )
+
+    with (
+        patch("app.api.v1.chat.get_llm_provider", return_value=FakeConfiguredLLM()),
+        patch(
+            "app.api.v1.chat.get_embedding_provider",
+            return_value=DeterministicTestEmbedder(),
+        ),
+    ):
+        resp = await client.post(
+            "/api/v1/chat",
+            json={
+                "repo_id": repo_id,
+                "message": "Where is AuthManager sign_token defined?",
+                "stream": False,
+                "filters": {
+                    "language": "python",
+                    "symbol_type": "interface",
+                    "include_tests": True,
+                },
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["retrieved_chunks"]) >= 1
+        assert "searched all indexed files for that language" in body["answer"]

@@ -323,6 +323,37 @@ class ChunkRepository:
         scored.sort(key=lambda item: item[1], reverse=True)
         return scored[:limit]
 
+    async def list_fallback_chunks(
+        self,
+        *,
+        repo_id: str,
+        commit_sha: str,
+        filters: RetrievalFilters,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return representative chunks matching filters when search finds none."""
+        cursor = self._chunks.find(
+            _build_base_query(repo_id, commit_sha, filters),
+            {"embedding": 0},
+        )
+        docs: list[dict[str, Any]] = []
+        async for doc in cursor:
+            if _matches_filters(doc, filters):
+                docs.append(doc)
+
+        def sort_key(doc: dict[str, Any]) -> tuple[int, int, str]:
+            is_test = 1 if bool(doc.get("isTest", False)) else 0
+            path = str(doc.get("filePath", "")).lower()
+            priority = 2
+            if path.endswith(".json") or path.startswith("readme"):
+                priority = 0
+            elif str(doc.get("symbolType", "")) in {"function", "method", "class"}:
+                priority = 1
+            return (is_test, priority, path)
+
+        docs.sort(key=sort_key)
+        return docs[:limit]
+
     async def find_related_chunks(
         self,
         *,

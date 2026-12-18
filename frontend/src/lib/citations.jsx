@@ -56,9 +56,12 @@ export function getRepoUsedLanguages(repo, files = []) {
   return ordered;
 }
 
-export function getRepoUsedSymbolTypes(files = []) {
+export function getRepoUsedSymbolTypes(files = [], selectedLanguage = "") {
   const seen = new Set();
   for (const file of files || []) {
+    if (selectedLanguage && file?.language !== selectedLanguage) {
+      continue;
+    }
     for (const sym of file?.symbols || []) {
       if (sym?.symbol_type) {
         seen.add(sym.symbol_type);

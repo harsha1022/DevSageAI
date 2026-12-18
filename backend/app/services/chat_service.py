@@ -22,6 +22,7 @@ from app.schemas.chat import (
     ConversationDetailResponse,
     ConversationMessageSchema,
     ConversationSummaryResponse,
+    RetrievalFilters,
     RetrievedChunk,
 )
 from app.services.llm_provider import LLMProvider
@@ -109,10 +110,10 @@ class ChatService:
         )
         conversation_id = str(conv_doc["conversationId"])
 
-        chunks = await self._retriever.retrieve(
+        chunks, filter_note = await self._retrieve_chunks_with_filter_fallback(
             repo_id=payload.repo_id,
             commit_sha=commit_sha,
-            query=payload.message,
+            question=payload.message,
             filters=payload.filters,
         )
         file_map = await self._chunk_repo.get_file_metadata_map(payload.repo_id, commit_sha)
@@ -134,8 +135,13 @@ class ChatService:
                 max_context_chars=self._settings.max_context_chars,
             )
             llm_response = await self._llm.generate(messages)
+            raw_answer = (
+                f"{filter_note}{llm_response.content}"
+                if filter_note
+                else llm_response.content
+            )
             validated = validate_citations(
-                answer_text=llm_response.content,
+                answer_text=raw_answer,
                 file_metadata_map=file_map,
                 retrieved_chunks=chunks,
             )
@@ -177,10 +183,10 @@ class ChatService:
 
         try:
             yield _format_sse("status", {"stage": "retrieving"})
-            chunks = await self._retriever.retrieve(
+            chunks, filter_note = await self._retrieve_chunks_with_filter_fallback(
                 repo_id=payload.repo_id,
                 commit_sha=commit_sha,
-                query=payload.message,
+                question=payload.message,
                 filters=payload.filters,
             )
             yield _format_sse(
@@ -214,6 +220,9 @@ class ChatService:
                 )
 
                 raw_parts: list[str] = []
+                if filter_note:
+                    raw_parts.append(filter_note)
+                    yield _format_sse("token", {"delta": filter_note})
                 async for delta in self._llm.stream(messages):
                     raw_parts.append(delta)
                     yield _format_sse("token", {"delta": delta})
@@ -331,6 +340,58 @@ class ChatService:
         deleted = await self._conv_repo.delete_for_user(conversation_id, user_id)
         if not deleted:
             raise NotFoundError("Conversation not found")
+
+    async def _retrieve_chunks_with_filter_fallback(
+        self,
+        *,
+        repo_id: str,
+        commit_sha: str,
+        question: str,
+        filters: RetrievalFilters,
+    ) -> tuple[list[RetrievedChunk], str | None]:
+        """Retrieve chunks for active filters, broadening only when filters yield zero hits."""
+        chunks = await self._retriever.retrieve(
+            repo_id=repo_id,
+            commit_sha=commit_sha,
+            query=question,
+            filters=filters,
+        )
+        if chunks:
+            return chunks, None
+
+        has_filters = bool(filters.language or filters.symbol_type or not filters.include_tests)
+        if not has_filters:
+            return [], None
+
+        if filters.language and (filters.symbol_type or not filters.include_tests):
+            lang_only = RetrievalFilters(language=filters.language, include_tests=True)
+            chunks = await self._retriever.retrieve(
+                repo_id=repo_id,
+                commit_sha=commit_sha,
+                query=question,
+                filters=lang_only,
+            )
+            if chunks:
+                return (
+                    chunks,
+                    f"No chunks matched Language={filters.language} with the selected "
+                    "symbol/test filters, so I searched all indexed files for that language.\n\n",
+                )
+
+        broad_chunks = await self._retriever.retrieve(
+            repo_id=repo_id,
+            commit_sha=commit_sha,
+            query=question,
+            filters=RetrievalFilters(),
+        )
+        if broad_chunks:
+            return (
+                broad_chunks,
+                "No chunks matched the active filters, so I searched across all indexed "
+                "files in this repository commit.\n\n",
+            )
+
+        return [], None
 
     async def _persist_turn(
         self,

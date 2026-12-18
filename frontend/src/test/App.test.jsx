@@ -408,6 +408,64 @@ describe("Repo Explainer Application", () => {
     );
   });
 
+  it("sanitizes Mermaid edge labels and cleans up stray Mermaid DOM errors", async () => {
+    useAuthStore.getState().setAuth("jwt-token-123", SAMPLE_USER);
+    const mermaidMod = (await import("mermaid")).default;
+    mermaidMod.render.mockImplementationOnce(async (_id, chart) => {
+      const stray = document.createElement("div");
+      stray.id = "dmermaid_test_stray";
+      stray.textContent = "Syntax error in text";
+      document.body.appendChild(stray);
+      expect(chart).toContain('-->|"Calls make_prediction()"|');
+      return { svg: '<svg data-testid="mermaid-svg"><text>Sanitized</text></svg>' };
+    });
+
+    const cachedExplanation = {
+      explanation_id: "exp-mermaid",
+      repo_id: "repo-1",
+      repo_full_name: "octocat/sample-repo",
+      commit_sha: "abc123456",
+      model: "gemini-3.5-flash-lite",
+      provider: "gemini",
+      created_at: "2026-12-11T13:00:00Z",
+      sections: [
+        {
+          key: "architecture",
+          title: "Architecture",
+          content: "Layered flow [python_app/auth.py:1-5].",
+          mermaid_diagram: 'flowchart TD\n  App["UI"] -->|Calls make_prediction()| Predict["Predict"]',
+          citations: [],
+          rejected_citations_count: 0,
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/explanation")) {
+          return { ok: true, json: async () => cachedExplanation };
+        }
+        if (url.includes("/repositories")) {
+          return {
+            ok: true,
+            json: async () => ({ items: [SAMPLE_REPO], total: 1, page: 1, page_size: 50 }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      }),
+    );
+
+    renderApp("/explain/repo-1");
+
+    expect(await screen.findByTestId("mermaid-svg")).toBeInTheDocument();
+    expect(mermaidMod.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ suppressErrorRendering: true }),
+    );
+    expect(document.getElementById("dmermaid_test_stray")).toBeNull();
+  });
+
   it("streams follow-up RAG chat response and opens Monaco viewer on citation click", async () => {
     useAuthStore.getState().setAuth("jwt-token-123", SAMPLE_USER);
 
@@ -557,6 +615,91 @@ describe("Repo Explainer Application", () => {
     await user.click(citationButtons[0]);
     await waitFor(() => {
       expect(screen.getByTestId("monaco-editor-mock")).toHaveTextContent("def sign_token(self):");
+    });
+  });
+
+  it("scopes symbol type options to the selected language and clears incompatible symbols", async () => {
+    useAuthStore.getState().setAuth("jwt-token-123", SAMPLE_USER);
+    const jsJsonRepo = {
+      ...SAMPLE_REPO,
+      languages: { javascript: 2, json: 1 },
+      file_count: 3,
+      chunk_count: 5,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/conversations")) {
+          return { ok: true, json: async () => [] };
+        }
+        if (url.includes("/files")) {
+          return {
+            ok: true,
+            json: async () => [
+              {
+                file_path: "src/App.jsx",
+                language: "javascript",
+                line_count: 20,
+                content_hash: "h1",
+                imports: [],
+                symbols: [
+                  {
+                    name: "App",
+                    symbol_type: "function",
+                    parent_symbol: null,
+                    start_line: 1,
+                    end_line: 20,
+                  },
+                ],
+                file_kind: "source",
+                is_test: false,
+                last_indexed: "2026-12-11T13:00:00Z",
+              },
+              {
+                file_path: "db.json",
+                language: "json",
+                line_count: 10,
+                content_hash: "h2",
+                imports: [],
+                symbols: [],
+                file_kind: "manifest",
+                is_test: false,
+                last_indexed: "2026-12-11T13:00:00Z",
+              },
+            ],
+          };
+        }
+        if (url.includes("/repositories")) {
+          return {
+            ok: true,
+            json: async () => ({ items: [jsJsonRepo], total: 1, page: 1, page_size: 50 }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderApp("/chat/repo-1");
+
+    const langSelect = await screen.findByLabelText(/^language$/i);
+    const symSelect = await screen.findByLabelText(/^symbol type$/i);
+
+    await waitFor(() => {
+      const symOptions = Array.from(symSelect.querySelectorAll("option")).map((o) => o.textContent);
+      expect(symOptions).toEqual(["All symbols", "Function"]);
+    });
+
+    await user.selectOptions(symSelect, "function");
+    expect(symSelect).toHaveValue("function");
+
+    await user.selectOptions(langSelect, "json");
+    await waitFor(() => {
+      const symOptions = Array.from(symSelect.querySelectorAll("option")).map((o) => o.textContent);
+      expect(symOptions).toEqual(["All symbols"]);
+      expect(symSelect).toHaveValue("");
     });
   });
 });

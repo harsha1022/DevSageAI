@@ -156,3 +156,23 @@ def test_discover_saves_readme_and_manifests_with_secret_filtering(tmp_path: Pat
 
     assert "nested/docker-compose.yml" not in by_path
     assert stats["excluded_sensitive"] >= 1
+
+
+def test_discover_source_files_includes_data_json_but_skips_lockfiles(tmp_path: Path) -> None:
+    """Discovery indexes JSON data files (like db.json) while ignoring lockfiles and credentials."""
+    (tmp_path / "db.json").write_text(
+        '{"tours": [{"id": 1, "name": "Jaipur"}]}\n', encoding="utf-8"
+    )
+    (tmp_path / "package-lock.json").write_text(
+        '{"name":"demo","lockfileVersion":3}\n', encoding="utf-8"
+    )
+    (tmp_path / "credentials.json").write_text('{"client_secret":"demo"}\n', encoding="utf-8")
+
+    discovered, _stats = discover_source_files(tmp_path)
+    by_path = {f.file_path: f for f in discovered}
+
+    assert "db.json" in by_path
+    assert by_path["db.json"].language == "json"
+    assert by_path["db.json"].file_kind == "manifest"
+    assert "package-lock.json" not in by_path
+    assert "credentials.json" not in by_path

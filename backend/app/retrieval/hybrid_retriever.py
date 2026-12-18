@@ -103,6 +103,17 @@ class HybridRetriever:
                 entry.from_keyword = True
 
         candidates = list(merged.values())
+        if not candidates:
+            fallback_docs = await self._chunk_repo.list_fallback_chunks(
+                repo_id=repo_id,
+                commit_sha=commit_sha,
+                filters=active_filters,
+                limit=k,
+            )
+            return [
+                _to_retrieved_chunk(doc, score=0.0, source="keyword")
+                for doc in fallback_docs
+            ]
         if self._settings.reranker_enabled and candidates:
             candidates = _rerank_candidates(query, candidates)
         else:

@@ -72,6 +72,10 @@ _GENERATED_OR_MINIFIED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r".*\.min\.(?:js|css)$", re.IGNORECASE),
     re.compile(r".*\.bundle\.js$", re.IGNORECASE),
     re.compile(r".*\.generated\.(?:ts|js|py|java)$", re.IGNORECASE),
+    re.compile(
+        r"^(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$",
+        re.IGNORECASE,
+    ),
 )
 
 _SECRET_CONTENT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -106,6 +110,8 @@ def classify_supported_file(
         return MANIFEST_FILENAMES[lower], "manifest"
 
     stem, ext = os.path.splitext(lower)
+    if ext == ".json":
+        return "json", "manifest"
     if stem == "readme" and ext in _README_EXTENSIONS:
         doc_lang = "markdown" if ext in {".md", ".markdown"} else "text"
         return doc_lang, "readme"

@@ -18,6 +18,7 @@ from app.schemas.explanation import (
 from app.services.llm_provider import LLMMessage, LLMProvider
 
 _MERMAID_BLOCK_RE = re.compile(r"```mermaid\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_UNQUOTED_EDGE_RE = re.compile(r"(-->|-\.->|==>)\s*\|([^|\"\n][^|\n]*?)\|")
 
 _EXPLAIN_SYSTEM_PROMPT = """You are Repo Explainer, a senior software engineer teaching a student.
 
@@ -63,7 +64,8 @@ _SECTION_SPECS: tuple[tuple[SectionKey, str, str], ...] = (
             "Explain the software architecture in depth under these subheadings:\n"
             "### System Diagram\n"
             "Include exactly one valid Mermaid flowchart (`flowchart TD` or `flowchart LR`) inside "
-            "a ```mermaid block using simple node IDs and quoted labels (e.g. UI[\"React\"]).\n"
+            "a ```mermaid block using simple node IDs, quoted node labels (e.g. UI[\"React\"]), "
+            "and quoted edge labels (e.g. UI -->|\"Calls API\"| API).\n"
             "### Layers & Component Responsibilities\n"
             "### End-to-End Data Flow\n"
             "Only include components confirmed in the files and cite [filePath:startLine-endLine]."
@@ -121,12 +123,17 @@ _ENTRY_BASENAMES = {
 
 
 def _extract_mermaid_diagram(text: str) -> str | None:
-    """Return the first Mermaid code block body if present."""
+    """Return the first Mermaid code block body with edge labels normalized for safe rendering."""
     match = _MERMAID_BLOCK_RE.search(text)
     if not match:
         return None
-    diagram = match.group(1).strip()
-    return diagram or None
+    diagram = match.group(1).strip().replace("\r", "")
+    if not diagram:
+        return None
+    return _UNQUOTED_EDGE_RE.sub(
+        lambda m: f'{m.group(1)}|"{m.group(2).strip().replace(chr(34), chr(39))}"|',
+        diagram,
+    )
 
 
 def _file_to_context_chunk(file_doc: dict[str, Any], *, max_lines: int = 120) -> RetrievedChunk:
