@@ -24,15 +24,18 @@ def test_discover_source_files_filters_ignored_dirs_and_secrets(tmp_path: Path) 
     assert "node_modules/ignored_pkg/index.js" not in discovered_paths
     assert "config/credentials.json" not in discovered_paths
     assert "python_app/leaked_key.py" not in discovered_paths
-    assert stats["ignored_dirs"] >= 1
     assert stats["excluded_sensitive"] >= 2
 
-    # Also verify `.env` exclusion explicitly in a temporary directory
+    # Explicitly verify `.env` and `node_modules/` exclusion in an isolated tmp_path
     (tmp_path / ".env").write_text("JWT_SECRET_KEY=topsecret\n", encoding="utf-8")
+    ignored_dir = tmp_path / "node_modules" / "ignored_pkg"
+    ignored_dir.mkdir(parents=True)
+    (ignored_dir / "index.js").write_text("export const x = 1;\n", encoding="utf-8")
     (tmp_path / "app.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
     tmp_files, tmp_stats = discover_source_files(tmp_path)
     assert [f.file_path for f in tmp_files] == ["app.py"]
     assert tmp_stats["excluded_sensitive"] == 1
+    assert tmp_stats["ignored_dirs"] == 1
 
 
 def test_tree_sitter_extracts_python_js_ts_and_java_symbols() -> None:
