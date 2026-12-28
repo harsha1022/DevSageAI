@@ -1,19 +1,29 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { lazy } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import { AppShell } from "@/components/layout/AppShell";
-import { ChatPage } from "@/pages/ChatPage";
-import { ExplainPage } from "@/pages/ExplainPage";
-import { ExplorerPage } from "@/pages/ExplorerPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { RegisterPage } from "@/pages/RegisterPage";
 import { RepositoriesPage } from "@/pages/RepositoriesPage";
+
+// Loaded on first visit, so signing in does not download the code viewer
+const ChatPage = lazy(() => import("@/pages/ChatPage").then((m) => ({ default: m.ChatPage })));
+const ExplainPage = lazy(() =>
+  import("@/pages/ExplainPage").then((m) => ({ default: m.ExplainPage })),
+);
+const ExplorerPage = lazy(() =>
+  import("@/pages/ExplorerPage").then((m) => ({ default: m.ExplorerPage })),
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       refetchOnWindowFocus: false,
+      // Repeating a 4xx request cannot succeed and only delays the error message
+      retry: (failureCount, error) =>
+        !(error?.status >= 400 && error?.status < 500) && failureCount < 2,
     },
   },
 });

@@ -29,7 +29,7 @@ MongoDB (users, repositories, file_metadata, code_chunks, jobs, explanations, co
 
 - **Untrusted Code Isolation:** Repository source files, comments, and READMEs are wrapped inside `<untrusted_repository_code>` tags so the LLM treats repo text purely as data and never follows instructions written inside a repository.
 - **Configured Model Names:**
-  - **OpenAI:** `gpt-4o-mini` (chat) and `text-embedding-3-small` (embeddings) — *active as of Dec 2026; OpenAI announced `gpt-4o-mini` sunset on Jan 14, 2027*.
+  - **OpenAI:** `gpt-6-luna` (chat) and `text-embedding-3-small` (embeddings). `gpt-6-luna` is OpenAI's replacement for `gpt-4o-mini`, which shuts down on Jan 14, 2027. If your `.env` sets `OPENAI_CHAT_MODEL=gpt-4o-mini`, change or remove that line.
   - **Gemini:** `gemini-3.5-flash-lite` (chat, replacing deprecated `gemini-2.5-flash`) and `gemini-embedding-001` (embeddings, replacing retired `text-embedding-004`).
 
 ---
@@ -40,13 +40,13 @@ MongoDB (users, repositories, file_metadata, code_chunks, jobs, explanations, co
 1. User logs in (JWT bearer token) and submits a public GitHub URL (`https://github.com/owner/repo` or `owner/repo`) to `POST /api/v1/repositories/connect`.
 2. User clicks **Index Repository** (`POST /api/v1/repositories/{repo_id}/index`), which queues `IngestionService.run_github_index_job` using FastAPI `BackgroundTasks`.
 3. The backend downloads the branch tarball safely (blocking path traversal), filters out `.git`, `node_modules`, `.env`, binaries, oversized files, and files matching secret patterns, and saves:
-   - Source files (`.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.java`) parsed with **Tree-sitter** into class/function chunks and vector embeddings.
+   - Source files (`.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.java`) parsed with **Tree-sitter** into class/function chunks, plus module chunks for code outside them (routes, constants, scripts), and vector embeddings.
    - **README** and **manifest files** (`package.json`, `requirements.txt`, `pyproject.toml`, `pom.xml`, `Dockerfile`, `docker-compose.yml`) saved in `file_metadata` and chunked so citations can point to them.
-4. Unchanged files across commits are reused by `contentHash` (incremental indexing).
+4. Unchanged files across commits are reused by `contentHash` (incremental indexing). Chunks that have no vector yet, for example after a rate limit, are embedded on the next run. Index data of the previous commit is removed once the new one is stored. Raise `INDEX_VERSION` in `ingestion_service.py` when you change parsing or chunking.
 
 ### Workflow 2: Explain & Ask Follow-Up Questions
 1. On **Explain Repo**, clicking **Generate Explanation** calls `POST /api/v1/repositories/{repo_id}/explain`.
-2. `ExplainService.generate_explanation` runs **6 separate LLM calls**—one per section (**Overview**, **Tech Stack**, **Architecture**, **Workflows**, **APIs**, **Main Functions**)—sending only the relevant files and symbols for each section.
+2. `ExplainService.generate_explanation` runs **6 separate LLM calls**—one per section (**Overview**, **Tech Stack**, **Architecture**, **Workflows**, **APIs**, **Main Functions**), three at a time—sending only the relevant files and symbols for each section.
 3. Every inline `[filePath:startLine-endLine]` citation is checked by `validate_citations` against MongoDB `file_metadata`. Missing facts are reported as `"not found"` instead of guessed, and bad citations are marked `[unverified:...]`.
 4. The Architecture section extracts a `mermaid` flowchart diagram, and the finished 6 sections are cached in MongoDB per `(repoId, commitSha)` (`GET /api/v1/repositories/{repo_id}/explanation`).
 5. Clicking **Ask Follow-up Questions** opens **Chat**, which runs `HybridRetriever` (vector similarity + keyword matching + symbol/test expansion) and streams a cited answer via SSE (`POST /api/v1/chat`). Clicking any citation opens those exact lines in Monaco Editor.

@@ -7,7 +7,16 @@ from pymongo.errors import DuplicateKeyError
 
 
 def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
-    return all(doc.get(key) == expected for key, expected in query.items())
+    return all(_value_matches(doc.get(key), expected) for key, expected in query.items())
+
+
+def _value_matches(value: Any, expected: Any) -> bool:
+    if isinstance(expected, dict):
+        if "$in" in expected:
+            return value in expected["$in"]
+        if "$ne" in expected:
+            return bool(value != expected["$ne"])
+    return bool(value == expected)
 
 
 def _apply_projection(doc: dict[str, Any], projection: dict[str, int] | None) -> dict[str, Any]:
@@ -102,12 +111,22 @@ class InMemoryCollection:
         return sum(1 for doc in self.docs if _matches(doc, query))
 
     async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> None:
-        set_fields = update.get("$set", {})
         for doc in self.docs:
             if _matches(doc, query):
-                for k, v in set_fields.items():
-                    doc[k] = deepcopy(v)
+                self._apply_update(doc, update)
                 return
+
+    async def update_many(self, query: dict[str, Any], update: dict[str, Any]) -> None:
+        for doc in self.docs:
+            if _matches(doc, query):
+                self._apply_update(doc, update)
+
+    @staticmethod
+    def _apply_update(doc: dict[str, Any], update: dict[str, Any]) -> None:
+        for k, v in update.get("$set", {}).items():
+            doc[k] = deepcopy(v)
+        for k, v in update.get("$push", {}).items():
+            doc.setdefault(k, []).extend(deepcopy(v["$each"]))
 
     async def delete_many(self, query: dict[str, Any]) -> None:
         self.docs = [doc for doc in self.docs if not _matches(doc, query)]

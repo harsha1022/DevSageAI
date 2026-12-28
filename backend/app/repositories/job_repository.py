@@ -62,6 +62,22 @@ class JobRepository:
             },
         )
 
+    async def fail_unfinished_jobs(self, message: str) -> None:
+        """Mark jobs left queued or running by a previous server process as failed."""
+        for status in ("queued", "running"):
+            await self._col.update_many(
+                {"status": status},
+                {
+                    "$set": {
+                        "status": "failed",
+                        "progress": 100,
+                        "message": "Indexing failed",
+                        "error": message,
+                        "updatedAt": datetime.now(UTC),
+                    }
+                },
+            )
+
     async def get_latest_for_repo(self, repo_id: str, user_id: str) -> dict[str, Any] | None:
         """Fetch the most recent job for an owned repository."""
         cursor = (

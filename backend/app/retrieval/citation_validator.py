@@ -6,8 +6,18 @@ from typing import Any
 
 from app.schemas.chat import Citation, RetrievedChunk
 
-_CITATION_RE = re.compile(
-    r"\[((?:[A-Za-z0-9_.\-/\\]+?\.[A-Za-z0-9]+)|(?:(?:[A-Za-z0-9_.\-/\\]+/)?(?:Dockerfile|README))):(\d+)(?:-(\d+))?\]"
+# Paths may hold framework characters: `app/[id]/page.tsx`, `(group)/@modal/x.ts`, `$user.tsx`
+_PATH_CHAR = r"(?:[A-Za-z0-9_.\-/\\@+$~()]|\[[A-Za-z0-9_.\-]+\])"
+_PATH = rf"(?:{_PATH_CHAR}+?\.[A-Za-z0-9]+|(?:{_PATH_CHAR}+/)?(?:Dockerfile|README))"
+_LINES = r"L?\d+(?:\s*[-\u2013]\s*L?\d+)?"
+
+_CITATION_RE = re.compile(rf"\[({_PATH}):(\d+)(?:-(\d+))?\]")
+# Models also write `[a.py:1-5, b.py:7]`, `[a.py:1-5, 9-12]` and `[a.py:L3-L8]`
+_LOOSE_CITATION_RE = re.compile(
+    rf"\[({_PATH}:{_LINES}(?:\s*[,;]\s*(?:{_PATH}:)?{_LINES})*)\]"
+)
+_LOOSE_PART_RE = re.compile(
+    rf"(?:({_PATH}):)?L?(\d+)(?:\s*[-\u2013]\s*L?(\d+))?(?:\s*[,;]\s*|$)"
 )
 
 _INSUFFICIENT_PHRASES = (
@@ -27,6 +37,29 @@ class ValidatedAnswer:
     citations: list[Citation]
     rejected_count: int
     insufficient_evidence: bool
+
+
+def normalize_citations(answer_text: str) -> str:
+    """Rewrite grouped or `L`-prefixed references as separate `[path:start-end]` citations."""
+
+    def _expand(match: re.Match[str]) -> str:
+        references: list[str] = []
+        path = ""
+        for part in _LOOSE_PART_RE.finditer(match.group(1)):
+            path = part.group(1) or path
+            lines = f"{part.group(2)}-{part.group(3)}" if part.group(3) else part.group(2)
+            references.append(f"[{path}:{lines}]")
+        return " ".join(references)
+
+    return _LOOSE_CITATION_RE.sub(_expand, answer_text)
+
+
+def extract_cited_paths(answer_text: str) -> set[str]:
+    """Return every file path that an answer cites."""
+    return {
+        match.group(1).replace("\\", "/")
+        for match in _CITATION_RE.finditer(normalize_citations(answer_text))
+    }
 
 
 def validate_citations(
@@ -93,7 +126,7 @@ def validate_citations(
             )
         return match.group(0)
 
-    cleaned_answer = _CITATION_RE.sub(_replace_or_keep, answer_text)
+    cleaned_answer = _CITATION_RE.sub(_replace_or_keep, normalize_citations(answer_text))
     lowered = cleaned_answer.lower()
     explicit_insufficient = any(phrase in lowered for phrase in _INSUFFICIENT_PHRASES)
     insufficient = explicit_insufficient or (len(verified) == 0 and rejected_count > 0)

@@ -54,12 +54,12 @@ class Settings(BaseSettings):
     auth_rate_limit_per_minute: int = 20
 
     # AI Provider Abstraction
-    # OpenAI: gpt-4o-mini (note: scheduled sunset Jan 2027) & text-embedding-3-small (active)
+    # OpenAI: gpt-6-luna (gpt-4o-mini shuts down on 2027-01-14) & text-embedding-3-small
     # Gemini: gemini-3.5-flash-lite & gemini-embedding-001 (text-embedding-004 was shut down)
     llm_provider: Literal["openai", "gemini"] = "openai"
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_chat_model: str = "gpt-4o-mini"
+    openai_chat_model: str = "gpt-6-luna"
     openai_embedding_model: str = "text-embedding-3-small"
     gemini_api_key: str | None = None
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"

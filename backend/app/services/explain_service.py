@@ -1,10 +1,14 @@
 """Generate and retrieve 6-section grounded repository explanations."""
 
+import asyncio
 import re
+from collections import Counter, defaultdict
+from itertools import chain, zip_longest
 from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, NotFoundError, ValidationError
+from app.prompts.rag_prompts import number_lines
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.explanation_repository import ExplanationRepository
 from app.repositories.repo_repository import RepoRepository
@@ -29,7 +33,8 @@ RULES:
 3. Format your answer in clean, structured Markdown using `###` subheadings, bullet points,
    numbered steps, and inline `code` spans so each part is thorough and easy to study.
 4. Cite source locations inline using exact [filePath:startLine-endLine] format
-   (for example: [app/main.py:1-25]).
+   (for example: [app/main.py:1-25]). Each code line starts with its real line number; use one
+   location per pair of brackets.
 5. If the provided files do not cover part of the request, explicitly write "not found"
    instead of guessing."""
 
@@ -179,6 +184,66 @@ def _chunk_doc_to_retrieved(doc: dict[str, Any]) -> RetrievedChunk:
     )
 
 
+_MAX_PARALLEL_SECTIONS = 3
+_MAX_TREE_FILES = 120
+_WORD_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+# Evidence that a chunk declares or calls an API, strongest first
+_API_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
+    (
+        3,
+        re.compile(
+            r"@\w+\.(?:get|post|put|patch|delete|route|websocket)\(|"
+            r"\b(?:app|router|server)\.(?:get|post|put|patch|delete|use|route)\(|"
+            r"@(?:Get|Post|Put|Patch|Delete|Request)(?:Mapping)?\b",
+        ),
+    ),
+    (2, re.compile(r"\bfetch\(|\baxios\b|\bapi(?:Get|Post|Put|Patch|Delete)\(|include_router\(")),
+)
+_API_PATH_RE = re.compile(r"(?:^|[/_.\-])(?:api|routes?|routers?|endpoints?|controllers?|views?)\b")
+
+
+def _spread_across_folders(docs: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Take documents from each folder in turn, so one folder cannot fill the context."""
+    by_folder: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for doc in docs:
+        by_folder[str(doc["filePath"]).rpartition("/")[0]].append(doc)
+    rounds = chain.from_iterable(zip_longest(*by_folder.values()))
+    return [doc for doc in rounds if doc is not None][:limit]
+
+
+def _api_score(doc: dict[str, Any]) -> int:
+    content = str(doc["content"])
+    score = sum(points for points, pattern in _API_PATTERNS if pattern.search(content))
+    return score + (1 if _API_PATH_RE.search(str(doc["filePath"]).lower()) else 0)
+
+
+def _rank_by_references(
+    candidates: list[dict[str, Any]],
+    all_chunks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Order symbols by how many files mention them, then by size."""
+    files_by_word: dict[str, set[str]] = defaultdict(set)
+    definitions: Counter[str] = Counter()
+    for doc in all_chunks:
+        for word in set(_WORD_RE.findall(str(doc["content"]))):
+            files_by_word[word].add(str(doc["filePath"]))
+    for doc in candidates:
+        definitions[_short_name(doc)] += 1
+
+    def rank(doc: dict[str, Any]) -> tuple[float, int]:
+        name = _short_name(doc)
+        # Names defined many times (`get`, `run`, `__init__`) say little about importance
+        mentions = len(files_by_word.get(name, ())) / definitions[name]
+        return (min(mentions, 20.0), int(doc["endLine"]) - int(doc["startLine"]))
+
+    return sorted(candidates, key=rank, reverse=True)
+
+
+def _short_name(doc: dict[str, Any]) -> str:
+    return str(doc["symbolName"]).split("#part", 1)[0].rsplit(".", 1)[-1]
+
+
 def _select_section_context(
     *,
     section_key: SectionKey,
@@ -194,8 +259,10 @@ def _select_section_context(
 
     file_tree_lines = [
         f"- {f['filePath']} ({f.get('language', 'text')}, {f.get('lineCount', 0)} lines)"
-        for f in sorted(file_docs, key=lambda d: str(d["filePath"]))[:60]
+        for f in sorted(file_docs, key=lambda d: str(d["filePath"]))[:_MAX_TREE_FILES]
     ]
+    if len(file_docs) > _MAX_TREE_FILES:
+        file_tree_lines.append(f"- ... and {len(file_docs) - _MAX_TREE_FILES} more files")
     selected_chunks: list[RetrievedChunk] = []
     extra_summary = "Indexed files:\n" + ("\n".join(file_tree_lines) or "none")
 
@@ -207,7 +274,7 @@ def _select_section_context(
             for f in source_files
             if str(f["filePath"]).rsplit("/", 1)[-1].lower() in _ENTRY_BASENAMES
         ]
-        for f in (entry_files or source_files)[:5]:
+        for f in (entry_files or _spread_across_folders(source_files, 5))[:5]:
             selected_chunks.append(_file_to_context_chunk(f, max_lines=80))
 
     elif section_key == "tech_stack":
@@ -226,7 +293,7 @@ def _select_section_context(
 
     elif section_key == "architecture":
         symbol_lines: list[str] = []
-        for f in source_files[:40]:
+        for f in _spread_across_folders(source_files, 40):
             syms = [str(s.get("name", "")) for s in f.get("symbols", [])[:8]]
             if syms:
                 symbol_lines.append(f"- {f['filePath']}: {', '.join(syms)}")
@@ -235,14 +302,11 @@ def _select_section_context(
         for f in readme_files[:1] + manifest_files[:3]:
             selected_chunks.append(_file_to_context_chunk(f, max_lines=70))
         # Spread selection across distinct files so frontend/backend/DB layers are all represented
-        seen_files: set[str] = set()
+        first_chunk_by_file: dict[str, dict[str, Any]] = {}
         for doc in non_test_chunks:
-            fp = str(doc["filePath"])
-            if fp not in seen_files:
-                seen_files.add(fp)
-                selected_chunks.append(_chunk_doc_to_retrieved(doc))
-            if len(seen_files) >= 12:
-                break
+            first_chunk_by_file.setdefault(str(doc["filePath"]), doc)
+        for doc in _spread_across_folders(list(first_chunk_by_file.values()), 12):
+            selected_chunks.append(_chunk_doc_to_retrieved(doc))
 
     elif section_key == "workflows":
         keywords = (
@@ -268,42 +332,15 @@ def _select_section_context(
                 for kw in keywords
             )
         ]
-        for doc in (matched or non_test_chunks)[:14]:
+        for doc in _spread_across_folders(matched or non_test_chunks, 14):
             selected_chunks.append(_chunk_doc_to_retrieved(doc))
 
     elif section_key == "apis":
-        api_keywords = (
-            "api",
-            "route",
-            "router",
-            "endpoint",
-            "controller",
-            "middleware",
-            "view",
-            "@app.",
-            "@router.",
-            "app.get(",
-            "app.post(",
-            "app.put(",
-            "app.delete(",
-            "app.use(",
-            "router.get(",
-            "router.post(",
-            "fetch(",
-            "axios",
-            "requestmapping",
-        )
-        matched = [
-            doc
-            for doc in non_test_chunks
-            if doc.get("language") in {"python", "javascript", "typescript", "java"}
-            and any(
-                kw in str(doc["filePath"]).lower() or kw in str(doc["content"]).lower()
-                for kw in api_keywords
-            )
-        ]
-        for doc in matched[:14]:
-            selected_chunks.append(_chunk_doc_to_retrieved(doc))
+        scored = [(_api_score(doc), doc) for doc in non_test_chunks]
+        for points in range(6, 0, -1):
+            matched = [doc for score, doc in scored if score == points]
+            for doc in _spread_across_folders(matched, 14 - len(selected_chunks)):
+                selected_chunks.append(_chunk_doc_to_retrieved(doc))
         if not selected_chunks:
             for f in source_files[:4]:
                 selected_chunks.append(_file_to_context_chunk(f, max_lines=60))
@@ -313,13 +350,18 @@ def _select_section_context(
             doc
             for doc in non_test_chunks
             if doc.get("symbolType") in {"function", "method", "class"}
+            # The first part of a split function shows its signature and purpose
+            or (doc.get("symbolType") == "subchunk" and str(doc["symbolName"]).endswith("#part1"))
         ]
-        ranked = sorted(
-            fn_chunks or non_test_chunks,
-            key=lambda d: int(d.get("endLine", 0)) - int(d.get("startLine", 0)),
-            reverse=True,
-        )
-        for doc in ranked[:14]:
+        ranked = _rank_by_references(fn_chunks or non_test_chunks, non_test_chunks)
+        per_file: Counter[str] = Counter()
+        for doc in ranked:
+            # A class and its methods can all rank high; leave room for other files
+            if per_file[str(doc["filePath"])] >= 3:
+                continue
+            per_file[str(doc["filePath"])] += 1
+            if len(selected_chunks) >= 14:
+                break
             selected_chunks.append(_chunk_doc_to_retrieved(doc))
 
     # Deduplicate by chunk_id while preserving order
@@ -351,11 +393,11 @@ def _build_section_messages(
             f'<untrusted_repository_code file="{chunk.file_path}" '
             f'lines="{chunk.start_line}-{chunk.end_line}" '
             f'symbol="{chunk.symbol_name}" type="{chunk.symbol_type}">\n'
-            f"{chunk.content}\n"
+            f"{number_lines(chunk.content, chunk.start_line)}\n"
             f"</untrusted_repository_code>"
         )
         if used + len(block) > max_context_chars and blocks:
-            break
+            continue  # A smaller file further down may still fit
         blocks.append(block)
         used += len(block)
 
@@ -456,44 +498,35 @@ class ExplainService:
 
         file_map = await self._chunk_repo.get_file_metadata_map(repo_id, commit_sha)
         file_docs = list(file_map.values())
-        chunk_docs = await self._chunk_repo.get_chunks_by_commit(repo_id, commit_sha)
+        chunk_docs = await self._chunk_repo.get_chunks_by_commit(
+            repo_id,
+            commit_sha,
+            include_embeddings=False,
+        )
         repo_full_name = str(repo_doc["fullName"])
 
-        section_docs: list[dict[str, Any]] = []
-        for key, title, instruction in _SECTION_SPECS:
-            extra_summary, context_chunks = _select_section_context(
-                section_key=key,
-                file_docs=file_docs,
-                chunk_docs=chunk_docs,
-            )
-            messages = _build_section_messages(
-                repo_full_name=repo_full_name,
-                commit_sha=commit_sha,
-                section_title=title,
-                instruction=instruction,
-                extra_summary=extra_summary,
-                chunks=context_chunks,
-                max_context_chars=min(self._settings.max_context_chars, 16000),
-            )
-            llm_response = await self._llm.generate(messages, max_tokens=1800)
-            validated = validate_citations(
-                answer_text=llm_response.content,
-                file_metadata_map=file_map,
-                retrieved_chunks=context_chunks,
-            )
-            mermaid_diagram = (
-                _extract_mermaid_diagram(validated.answer) if key == "architecture" else None
-            )
-            section_docs.append(
-                {
-                    "key": key,
-                    "title": title,
-                    "content": validated.answer,
-                    "mermaidDiagram": mermaid_diagram,
-                    "citations": [c.model_dump() for c in validated.citations],
-                    "rejectedCitationsCount": validated.rejected_count,
-                }
-            )
+        semaphore = asyncio.Semaphore(_MAX_PARALLEL_SECTIONS)
+
+        async def build_section(key: SectionKey, title: str, instruction: str) -> dict[str, Any]:
+            async with semaphore:
+                return await self._generate_section(
+                    key=key,
+                    title=title,
+                    instruction=instruction,
+                    repo_full_name=repo_full_name,
+                    commit_sha=commit_sha,
+                    file_map=file_map,
+                    file_docs=file_docs,
+                    chunk_docs=chunk_docs,
+                )
+
+        # Sections do not depend on each other; the limit keeps free-tier rate limits in reach
+        tasks = [asyncio.create_task(build_section(*spec)) for spec in _SECTION_SPECS]
+        try:
+            section_docs = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
 
         saved = await self._explanation_repo.save_explanation(
             repo_id=repo_id,
@@ -505,6 +538,50 @@ class ExplainService:
             provider=self._llm.provider_name,
         )
         return to_explanation_response(saved)
+
+    async def _generate_section(
+        self,
+        *,
+        key: SectionKey,
+        title: str,
+        instruction: str,
+        repo_full_name: str,
+        commit_sha: str,
+        file_map: dict[str, dict[str, Any]],
+        file_docs: list[dict[str, Any]],
+        chunk_docs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Write one section from its own context and check its citations."""
+        extra_summary, context_chunks = _select_section_context(
+            section_key=key,
+            file_docs=file_docs,
+            chunk_docs=chunk_docs,
+        )
+        messages = _build_section_messages(
+            repo_full_name=repo_full_name,
+            commit_sha=commit_sha,
+            section_title=title,
+            instruction=instruction,
+            extra_summary=extra_summary,
+            chunks=context_chunks,
+            max_context_chars=min(self._settings.max_context_chars, 16000),
+        )
+        llm_response = await self._llm.generate(messages, max_tokens=1800)
+        validated = validate_citations(
+            answer_text=llm_response.content,
+            file_metadata_map=file_map,
+            retrieved_chunks=context_chunks,
+        )
+        return {
+            "key": key,
+            "title": title,
+            "content": validated.answer,
+            "mermaidDiagram": (
+                _extract_mermaid_diagram(validated.answer) if key == "architecture" else None
+            ),
+            "citations": [c.model_dump() for c in validated.citations],
+            "rejectedCitationsCount": validated.rejected_count,
+        }
 
     async def _require_indexed_repo(self, *, repo_id: str, owner_id: str) -> dict[str, Any]:
         repo_doc = await self._repo_repo.get_by_id_for_owner(repo_id, owner_id)

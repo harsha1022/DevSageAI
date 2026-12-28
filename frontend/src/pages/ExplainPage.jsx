@@ -1,30 +1,40 @@
-import Editor from "@monaco-editor/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  AlertCircle,
-  BookOpenText,
-  Code2,
-  FileCode2,
-  FolderGit2,
-  MessageSquareCode,
-  RefreshCw,
-  Sparkles,
-} from "lucide-react";
-import mermaid from "mermaid";
-import { useEffect, useId, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { MessageSquareCode, RefreshCw, Sparkles } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 
-import { Badge } from "@/components/ui/badge";
+import { RepoPicker } from "@/components/repo/RepoPicker";
+import { SourceViewer } from "@/components/repo/SourceViewer";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { StructuredSectionContent, mapMonacoLanguage } from "@/lib/citations";
-import {
-  explainRepository,
-  getIndexedFileContent,
-  getRepositoryExplanation,
-  listRepositories,
-} from "@/services/repositories";
+import { ErrorNotice, NoRepositories, NotIndexedNotice } from "@/components/ui/notice";
+import { useActiveRepo } from "@/hooks/useActiveRepo";
+import { CitationList, StructuredSectionContent } from "@/lib/citations";
+import { explainRepository, getRepositoryExplanation } from "@/services/repositories";
 import { useThemeStore } from "@/store/useThemeStore";
+
+const MERMAID_COLORS = {
+  dark: {
+    darkMode: true,
+    background: "#161f22",
+    primaryColor: "#223135",
+    primaryTextColor: "#e7eeef",
+    primaryBorderColor: "#6fc7ca",
+    lineColor: "#93a5ab",
+    secondaryColor: "#2a3437",
+    tertiaryColor: "#1b2629",
+    edgeLabelBackground: "#161f22",
+  },
+  light: {
+    background: "#ffffff",
+    primaryColor: "#e8f0f2",
+    primaryTextColor: "#15252e",
+    primaryBorderColor: "#0c5b69",
+    lineColor: "#51626a",
+    secondaryColor: "#eef3f4",
+    tertiaryColor: "#f5f8f9",
+    edgeLabelBackground: "#ffffff",
+  },
+};
 
 function sanitizeMermaidChart(chart) {
   if (!chart) return "";
@@ -37,14 +47,12 @@ function sanitizeMermaidChart(chart) {
     });
 }
 
-function removeStrayMermaidErrors(renderId) {
-  if (typeof document === "undefined") return;
-  document.getElementById(`dmermaid_${renderId}`)?.remove();
+function removeStrayMermaidErrors() {
   document.querySelectorAll('[id^="dmermaid"]').forEach((el) => el.remove());
 }
 
 function MermaidDiagram({ chart, theme }) {
-  const renderId = useId().replace(/:/g, "_");
+  const renderId = useId().replace(/[^A-Za-z0-9]/g, "_");
   const [svg, setSvg] = useState("");
   const [renderFailed, setRenderFailed] = useState(false);
 
@@ -54,55 +62,59 @@ function MermaidDiagram({ chart, theme }) {
     setSvg("");
 
     async function renderChart() {
-      const preparedChart = sanitizeMermaidChart(chart);
       try {
+        // Mermaid is by far the largest dependency, so it loads only when a diagram is shown
+        const { default: mermaid } = await import("mermaid");
+        if (!active) return;
         mermaid.initialize({
           startOnLoad: false,
-          theme: theme === "dark" ? "dark" : "default",
+          theme: "base",
+          themeVariables: {
+            ...MERMAID_COLORS[theme === "dark" ? "dark" : "light"],
+            fontFamily: "'IBM Plex Sans Variable', system-ui, sans-serif",
+          },
           securityLevel: "strict",
           suppressErrorRendering: true,
         });
-        const result = await mermaid.render(`mermaid_${renderId}`, preparedChart);
-        removeStrayMermaidErrors(renderId);
-        if (active && result?.svg) {
-          if (result.svg.includes("Syntax error in text")) {
-            setRenderFailed(true);
-          } else {
-            setSvg(result.svg);
-          }
+        const result = await mermaid.render(`mermaid_${renderId}`, sanitizeMermaidChart(chart));
+        if (!active) return;
+        if (!result?.svg || result.svg.includes("Syntax error in text")) {
+          setRenderFailed(true);
+        } else {
+          setSvg(result.svg);
         }
       } catch {
-        removeStrayMermaidErrors(renderId);
-        if (active) {
-          setRenderFailed(true);
-        }
+        if (active) setRenderFailed(true);
+      } finally {
+        // A cancelled run must not remove the element that its replacement is drawing in
+        if (active) removeStrayMermaidErrors();
       }
     }
 
-    if (chart) {
-      void renderChart();
-    }
+    void renderChart();
     return () => {
       active = false;
-      removeStrayMermaidErrors(renderId);
+      removeStrayMermaidErrors();
     };
   }, [chart, renderId, theme]);
 
-  if (svg && !renderFailed) {
+  if (svg) {
     return (
       <div
-        className="overflow-x-auto rounded-md border bg-background/80 p-3"
+        className="overflow-x-auto rounded-md border bg-card p-4 [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:min-w-[480px]"
         dangerouslySetInnerHTML={{ __html: svg }}
       />
     );
   }
-
+  if (!renderFailed) {
+    return <p className="text-sm text-muted-foreground">Drawing diagram...</p>;
+  }
   return (
     <div data-testid="mermaid-fallback" className="space-y-1.5">
-      <p className="text-xs text-muted-foreground">
-        Diagram preview unavailable; showing Mermaid source:
+      <p className="text-sm text-muted-foreground">
+        This diagram could not be drawn. Its Mermaid source:
       </p>
-      <pre className="overflow-x-auto rounded-md border bg-secondary/40 p-3 font-mono text-xs">
+      <pre className="overflow-x-auto rounded-md bg-secondary p-3 font-mono text-[13px]">
         {chart}
       </pre>
     </div>
@@ -110,129 +122,77 @@ function MermaidDiagram({ chart, theme }) {
 }
 
 export function ExplainPage() {
-  const { repoId: routeRepoId } = useParams();
   const navigate = useNavigate();
+  const { repos, activeRepo, activeRepoId, isLoading, error } = useActiveRepo();
+
+  if (isLoading) {
+    return <p className="p-6 text-sm text-muted-foreground">Loading repositories...</p>;
+  }
+  if (error) return <ErrorNotice className="m-6">{error.message}</ErrorNotice>;
+  if (repos.length === 0) {
+    return (
+      <NoRepositories>
+        Connect and index a public GitHub repository, then generate its explanation here.
+      </NoRepositories>
+    );
+  }
+  return (
+    <RepoExplanation
+      // Per-repository state: a selected file or a running request must not carry over
+      key={activeRepoId}
+      repo={activeRepo}
+      repoId={activeRepoId}
+      picker={
+        <RepoPicker
+          label="Repository to explain"
+          repos={repos}
+          activeRepo={activeRepo}
+          activeRepoId={activeRepoId}
+          onChange={(id) => navigate(`/explain/${id}`)}
+        />
+      }
+    />
+  );
+}
+
+function RepoExplanation({ repo, repoId, picker }) {
   const queryClient = useQueryClient();
   const theme = useThemeStore((state) => state.theme);
-  const editorRef = useRef(null);
-
   const [selectedSource, setSelectedSource] = useState(null);
-
-  const reposQuery = useQuery({
-    queryKey: ["repositories"],
-    queryFn: () => listRepositories(1, 50),
-  });
-
-  const indexedRepos = (reposQuery.data?.items ?? []).filter((r) => Boolean(r.current_commit_sha));
-  const activeRepoId =
-    routeRepoId || indexedRepos[0]?.repo_id || reposQuery.data?.items[0]?.repo_id || "";
-  const activeRepo = reposQuery.data?.items.find((r) => r.repo_id === activeRepoId);
+  const commitSha = repo?.current_commit_sha;
+  const explanationKey = ["repo-explanation", repoId, commitSha];
 
   const explanationQuery = useQuery({
-    queryKey: ["repo-explanation", activeRepoId],
-    queryFn: () => getRepositoryExplanation(activeRepoId),
-    enabled: Boolean(activeRepoId && activeRepo?.current_commit_sha),
+    queryKey: explanationKey,
+    queryFn: () => getRepositoryExplanation(repoId),
+    enabled: Boolean(commitSha),
     retry: false,
   });
 
   const explainMutation = useMutation({
-    mutationFn: ({ repoId, force }) => explainRepository(repoId, force),
-    onSuccess: (data) => {
-      queryClient.setQueryData(["repo-explanation", activeRepoId], data);
-    },
+    mutationFn: (force) => explainRepository(repoId, force),
+    onSuccess: (data) => queryClient.setQueryData(explanationKey, data),
   });
 
-  const sourceFileQuery = useQuery({
-    queryKey: ["explain-source-file", activeRepoId, selectedSource?.filePath],
-    queryFn: () => getIndexedFileContent(activeRepoId, selectedSource.filePath),
-    enabled: Boolean(activeRepoId && selectedSource?.filePath),
-  });
-
-  useEffect(() => {
-    if (selectedSource && sourceFileQuery.data && editorRef.current) {
-      editorRef.current.revealLineInCenter(selectedSource.startLine);
-      editorRef.current.setSelection({
-        startLineNumber: selectedSource.startLine,
-        startColumn: 1,
-        endLineNumber: selectedSource.endLine,
-        endColumn: 1,
-      });
-    }
-  }, [selectedSource, sourceFileQuery.data]);
-
-  if (reposQuery.isLoading) {
-    return <p className="text-sm text-muted-foreground">Loading repositories...</p>;
-  }
-
-  if (!reposQuery.data?.items.length) {
-    return (
-      <Card className="mx-auto max-w-2xl">
-        <CardHeader>
-          <CardTitle>No Repositories Connected</CardTitle>
-          <CardDescription>
-            Connect and index a public GitHub repository before generating an explanation.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Button asChild size="sm">
-            <Link to="/repositories">Go to Repositories</Link>
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
-
-  const explanation = explainMutation.data ?? explanationQuery.data ?? null;
-  const notGeneratedYet =
-    explanationQuery.isError && explanationQuery.error?.status === 404 && !explainMutation.data;
+  const explanation = explanationQuery.data ?? null;
+  const notGeneratedYet = explanationQuery.error?.status === 404;
   const errorMessage =
-    (explainMutation.error instanceof Error ? explainMutation.error.message : null) ||
-    (!notGeneratedYet && explanationQuery.error instanceof Error
-      ? explanationQuery.error.message
-      : null);
+    explainMutation.error?.message ||
+    (notGeneratedYet ? null : explanationQuery.error?.message) ||
+    null;
 
   return (
-    <div className="mx-auto flex max-w-7xl flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <FolderGit2 className="h-5 w-5 text-primary" />
-          <select
-            aria-label="Repository to explain"
-            value={activeRepoId}
-            onChange={(e) => {
-              setSelectedSource(null);
-              navigate(`/explain/${e.target.value}`);
-            }}
-            className="rounded-md border border-input bg-card px-3 py-1.5 text-sm font-medium"
-          >
-            {reposQuery.data.items.map((repo) => (
-              <option key={repo.repo_id} value={repo.repo_id}>
-                {repo.full_name} ({repo.selected_branch})
-              </option>
-            ))}
-          </select>
-
-          {activeRepo?.current_commit_sha ? (
-            <Badge variant="secondary" className="font-mono text-xs">
-              @{activeRepo.current_commit_sha.slice(0, 7)}
-            </Badge>
-          ) : (
-            <Badge variant="warning">Not indexed</Badge>
-          )}
-        </div>
-
+    <div className="mx-auto max-w-[1500px] px-4 py-5 md:px-6">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+        {picker}
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
-            onClick={() =>
-              explainMutation.mutate({
-                repoId: activeRepoId,
-                force: Boolean(explanation),
-              })
-            }
-            disabled={!activeRepo?.current_commit_sha || explainMutation.isPending}
+            variant={explanation ? "outline" : "default"}
+            onClick={() => explainMutation.mutate(Boolean(explanation))}
+            disabled={!commitSha || explainMutation.isPending}
           >
-            {explanation ? (
+            {explanation || explainMutation.isPending ? (
               <RefreshCw className={explainMutation.isPending ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
             ) : (
               <Sparkles className="h-4 w-4" />
@@ -243,9 +203,8 @@ export function ExplainPage() {
                 ? "Regenerate Explanation"
                 : "Generate Explanation"}
           </Button>
-
-          <Button asChild size="sm" variant="secondary">
-            <Link to={`/chat/${activeRepoId}`}>
+          <Button asChild size="sm" variant={explanation ? "default" : "outline"}>
+            <Link to={`/chat/${repoId}`}>
               <MessageSquareCode className="h-4 w-4" />
               Ask Follow-up Questions
             </Link>
@@ -253,190 +212,114 @@ export function ExplainPage() {
         </div>
       </div>
 
-      {!activeRepo?.current_commit_sha && (
-        <Card className="border-amber-500/40 bg-amber-500/10">
-          <CardContent className="flex items-center justify-between p-4 text-sm text-amber-300">
-            <span>Index this repository first so its source files and README are available.</span>
-            <Button asChild size="sm" variant="outline">
-              <Link to="/repositories">Go to Repositories</Link>
-            </Button>
-          </CardContent>
-        </Card>
-      )}
+      <div className="space-y-3">
+        {!commitSha && (
+          <NotIndexedNotice>
+            Index this repository first, so its source files and README are available.
+          </NotIndexedNotice>
+        )}
+        {errorMessage && <ErrorNotice>{errorMessage}</ErrorNotice>}
+      </div>
 
-      {errorMessage && (
-        <div
-          role="alert"
-          className="flex items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{errorMessage}</span>
-        </div>
-      )}
-
-      {explanationQuery.isLoading && !explanation ? (
-        <Card>
-          <CardContent className="p-6 text-sm text-muted-foreground">
-            Loading saved repository explanation...
-          </CardContent>
-        </Card>
-      ) : !explanation ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <BookOpenText className="h-4 w-4 text-primary" />
-              No Explanation Generated Yet
-            </CardTitle>
-            <CardDescription>
-              Click <strong>Generate Explanation</strong> to produce six grounded sections
-              (Overview, Tech Stack, Architecture with Mermaid diagram, Workflows, APIs, and Main
-              Functions) saved in MongoDB for this commit.
-            </CardDescription>
-          </CardHeader>
-        </Card>
-      ) : (
-        <div className="grid gap-5 lg:grid-cols-12">
-          <div className="space-y-4 lg:col-span-7">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>
-                Explained commit{" "}
-                <code className="font-mono">{explanation.commit_sha.slice(0, 7)}</code>
-              </span>
-              <span>
-                {explanation.provider} · {explanation.model}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap gap-1.5 rounded-md border bg-card/60 p-2">
+      {explanation ? (
+        <div className="grid gap-x-8 gap-y-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,44%)]">
+          <article className="min-w-0">
+            <nav
+              aria-label="Explanation sections"
+              className="sticky top-0 z-10 -mx-1 flex gap-1 overflow-x-auto bg-background px-1 py-2"
+            >
               {explanation.sections.map((section, idx) => (
                 <a
-                  key={`nav-${section.key}`}
+                  key={section.key}
                   href={`#section-${section.key}`}
-                  className="rounded px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="shrink-0 rounded px-2 py-1 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   {idx + 1}. {section.title}
                 </a>
               ))}
-            </div>
+            </nav>
 
-            {explanation.sections.map((section, idx) => (
-              <Card key={section.key} id={`section-${section.key}`}>
-                <CardHeader className="pb-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Badge variant="secondary" className="font-mono text-[11px]">
-                        Step {idx + 1}
-                      </Badge>
-                      <CardTitle className="text-base">{section.title}</CardTitle>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {section.citations.length > 0 && (
-                        <Badge variant="outline" className="font-mono text-[11px]">
-                          {section.citations.length} citations
-                        </Badge>
-                      )}
-                      {section.rejected_citations_count > 0 && (
-                        <Badge variant="warning" className="text-[11px]">
-                          {section.rejected_citations_count} unverified stripped
-                        </Badge>
-                      )}
-                    </div>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-3 text-sm">
-                  {section.mermaid_diagram && (
-                    <MermaidDiagram chart={section.mermaid_diagram} theme={theme} />
+            {explanation.sections.map((section) => (
+              <section
+                key={section.key}
+                id={`section-${section.key}`}
+                className="max-w-[78ch] scroll-mt-12 space-y-4 border-t py-6 first-of-type:border-t-0 first-of-type:pt-3"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="text-xl font-semibold tracking-tight">{section.title}</h2>
+                  {section.rejected_citations_count > 0 && (
+                    <span className="text-[13px] text-warning">
+                      {section.rejected_citations_count === 1
+                        ? "1 citation could not be verified"
+                        : `${section.rejected_citations_count} citations could not be verified`}
+                    </span>
                   )}
-
-                  <StructuredSectionContent
-                    content={section.content}
-                    citations={section.citations}
-                    onSelectCitation={setSelectedSource}
-                    stripMermaid={Boolean(section.mermaid_diagram)}
-                  />
-
-                  {section.citations.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 border-t pt-2">
-                      {section.citations.map((cit, idx) => (
-                        <button
-                          key={`${section.key}-${cit.file_path}-${cit.start_line}-${idx}`}
-                          type="button"
-                          onClick={() =>
-                            setSelectedSource({
-                              filePath: cit.file_path,
-                              startLine: cit.start_line,
-                              endLine: cit.end_line,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[11px] text-primary hover:bg-primary/20"
-                        >
-                          <FileCode2 className="h-3 w-3" />
-                          <span>
-                            {cit.file_path}:{cit.start_line}
-                            {cit.end_line !== cit.start_line ? `-${cit.end_line}` : ""}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-
-          <Card className="flex h-[38rem] flex-col lg:sticky lg:top-20 lg:col-span-5">
-            <CardHeader className="border-b px-4 py-3">
-              <div className="flex items-center justify-between gap-2">
-                <CardTitle className="flex items-center gap-2 font-mono text-xs">
-                  <Code2 className="h-4 w-4 text-primary" />
-                  {selectedSource ? selectedSource.filePath : "Cited Source Viewer"}
-                </CardTitle>
-                {selectedSource && (
-                  <Badge variant="default" className="font-mono text-[11px]">
-                    L{selectedSource.startLine}-L{selectedSource.endLine}
-                  </Badge>
-                )}
-              </div>
-            </CardHeader>
-            <CardContent className="min-h-0 flex-1 p-0">
-              {selectedSource ? (
-                sourceFileQuery.data ? (
-                  <Editor
-                    height="100%"
-                    language={mapMonacoLanguage(sourceFileQuery.data.language)}
-                    theme={theme === "dark" ? "vs-dark" : "light"}
-                    value={sourceFileQuery.data.content}
-                    onMount={(editor) => {
-                      editorRef.current = editor;
-                      editor.revealLineInCenter(selectedSource.startLine);
-                      editor.setSelection({
-                        startLineNumber: selectedSource.startLine,
-                        startColumn: 1,
-                        endLineNumber: selectedSource.endLine,
-                        endColumn: 1,
-                      });
-                    }}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                ) : (
-                  <p className="p-4 text-xs text-muted-foreground">
-                    {sourceFileQuery.isLoading ? "Loading file..." : "Unable to load source file."}
-                  </p>
-                )
-              ) : (
-                <div className="flex h-full items-center justify-center p-6 text-center text-xs text-muted-foreground">
-                  Click any file citation in the explanation sections to inspect the exact lines in
-                  Monaco Editor.
                 </div>
-              )}
-            </CardContent>
-          </Card>
+
+                <StructuredSectionContent
+                  content={section.content}
+                  citations={section.citations}
+                  onSelectCitation={setSelectedSource}
+                  diagram={
+                    section.mermaid_diagram && (
+                      <MermaidDiagram chart={section.mermaid_diagram} theme={theme} />
+                    )
+                  }
+                />
+                <CitationList
+                  citations={section.citations}
+                  onSelectCitation={setSelectedSource}
+                />
+              </section>
+            ))}
+
+            <p className="border-t py-4 text-[13px] text-muted-foreground">
+              Written by {explanation.model} for commit{" "}
+              <code className="font-mono">{explanation.commit_sha.slice(0, 7)}</code>
+            </p>
+          </article>
+
+          <aside
+            aria-label="Cited source"
+            className={
+              selectedSource
+                ? "sticky bottom-0 h-[45dvh] overflow-hidden rounded-md border bg-card xl:top-5 xl:h-[calc(100dvh-2.5rem)]"
+                : "hidden h-[calc(100dvh-2.5rem)] overflow-hidden rounded-md border bg-card xl:sticky xl:top-5 xl:block"
+            }
+          >
+            <SourceViewer
+              repoId={repoId}
+              commitSha={commitSha}
+              source={selectedSource}
+              emptyMessage="Select a highlighted citation to read the lines it refers to."
+            />
+          </aside>
         </div>
+      ) : (
+        commitSha && (
+          <div className="max-w-xl py-14">
+            {explanationQuery.isLoading ? (
+              <p className="text-sm text-muted-foreground">Loading saved explanation...</p>
+            ) : explainMutation.isPending ? (
+              <>
+                <h1 className="text-xl font-semibold tracking-tight">Writing the explanation</h1>
+                <p className="mt-2 text-sm text-muted-foreground">
+                  All six sections appear here when the last one is finished. This page can stay in
+                  the background.
+                </p>
+              </>
+            ) : (
+              <>
+                <h1 className="text-xl font-semibold tracking-tight">No explanation yet</h1>
+                <p className="mt-2 text-sm text-muted-foreground">
+                  Generate one to get six sections: overview, tech stack, architecture with a
+                  diagram, workflows, APIs and main functions. Each claim links to the code behind
+                  it, and the result is saved for this commit.
+                </p>
+              </>
+            )}
+          </div>
+        )
       )}
     </div>
   );

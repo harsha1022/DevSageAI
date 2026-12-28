@@ -14,17 +14,17 @@ class ConversationRepository:
     def __init__(self, db: AsyncDatabase[dict[str, Any]]) -> None:
         self._col = db["conversations"]
 
-    async def create_conversation(
-        self,
+    @staticmethod
+    def new_conversation(
         *,
         user_id: str,
         repo_id: str,
         commit_sha: str,
         title: str,
     ) -> dict[str, Any]:
-        """Create a new conversation document."""
+        """Build an unsaved conversation; `append_messages` stores it with its first answer."""
         now = datetime.now(UTC)
-        doc: dict[str, Any] = {
+        return {
             "conversationId": str(uuid4()),
             "userId": user_id,
             "repoId": repo_id,
@@ -34,8 +34,6 @@ class ConversationRepository:
             "createdAt": now,
             "updatedAt": now,
         }
-        await self._col.insert_one(doc)
-        return doc
 
     async def get_by_id_for_user(
         self,
@@ -61,7 +59,15 @@ class ConversationRepository:
             query["repoId"] = repo_id
         skip = (page - 1) * page_size
         cursor = (
-            self._col.find(query)
+            # The list only needs a message count, not the stored answers and source chunks
+            self._col.find(
+                query,
+                {
+                    "messages.content": 0,
+                    "messages.citations": 0,
+                    "messages.retrievedChunks": 0,
+                },
+            )
             .sort("updatedAt", DESCENDING)
             .skip(skip)
             .limit(page_size)
@@ -71,26 +77,24 @@ class ConversationRepository:
     async def append_messages(
         self,
         *,
-        conversation_id: str,
-        user_id: str,
+        conversation: dict[str, Any],
+        is_new: bool,
         new_messages: list[dict[str, Any]],
-        commit_sha: str | None = None,
+        commit_sha: str,
     ) -> None:
-        """Append messages to an owned conversation."""
-        doc = await self.get_by_id_for_user(conversation_id, user_id)
-        if doc is None:
+        """Append messages, storing the conversation first if this is its first answer."""
+        if is_new:
+            await self._col.insert_one({**conversation, "messages": new_messages})
             return
-        existing = list(doc.get("messages", []))
-        existing.extend(new_messages)
-        updates: dict[str, Any] = {
-            "messages": existing,
-            "updatedAt": datetime.now(UTC),
-        }
-        if commit_sha:
-            updates["commitSha"] = commit_sha
         await self._col.update_one(
-            {"conversationId": conversation_id, "userId": user_id},
-            {"$set": updates},
+            {
+                "conversationId": conversation["conversationId"],
+                "userId": conversation["userId"],
+            },
+            {
+                "$push": {"messages": {"$each": new_messages}},
+                "$set": {"commitSha": commit_sha, "updatedAt": datetime.now(UTC)},
+            },
         )
 
     async def delete_for_user(self, conversation_id: str, user_id: str) -> bool:

@@ -1,56 +1,111 @@
+@import "@fontsource-variable/ibm-plex-sans/wght.css";
+@import "@fontsource/ibm-plex-mono/latin-400.css";
+@import "@fontsource/ibm-plex-mono/latin-500.css";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
   :root {
-    --background: 210 20% 98%;
-    --foreground: 222 47% 11%;
+    color-scheme: light;
+    --background: 195 22% 96%;
+    --foreground: 203 38% 13%;
     --card: 0 0% 100%;
-    --card-foreground: 222 47% 11%;
-    --primary: 221 83% 53%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96%;
-    --secondary-foreground: 222 47% 11%;
-    --muted: 210 40% 96%;
-    --muted-foreground: 215 16% 47%;
-    --accent: 210 40% 94%;
-    --accent-foreground: 222 47% 11%;
-    --destructive: 0 84% 60%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 214 32% 91%;
-    --input: 214 32% 91%;
-    --ring: 221 83% 53%;
-    --radius: 0.5rem;
+    --card-foreground: 203 38% 13%;
+    --primary: 189 80% 23%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 195 20% 92%;
+    --secondary-foreground: 203 38% 13%;
+    --muted: 195 20% 92%;
+    --muted-foreground: 202 14% 37%;
+    --accent: 193 24% 90%;
+    --accent-foreground: 203 38% 13%;
+    --destructive: 4 70% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 155 65% 25%;
+    --warning: 22 85% 34%;
+    --cite: 47 96% 76%;
+    --cite-foreground: 36 90% 17%;
+    --border: 197 18% 84%;
+    --input: 197 14% 60%;
+    --ring: 189 80% 30%;
+    --radius: 0.375rem;
   }
 
   .dark {
-    --background: 222 25% 7%;
-    --foreground: 210 25% 95%;
-    --card: 222 22% 10%;
-    --card-foreground: 210 25% 95%;
-    --primary: 217 91% 60%;
-    --primary-foreground: 222 47% 11%;
-    --secondary: 220 18% 15%;
-    --secondary-foreground: 210 25% 95%;
-    --muted: 220 18% 14%;
-    --muted-foreground: 215 16% 62%;
-    --accent: 220 18% 17%;
-    --accent-foreground: 210 25% 95%;
-    --destructive: 0 63% 45%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 220 17% 18%;
-    --input: 220 17% 18%;
-    --ring: 217 91% 60%;
+    color-scheme: dark;
+    --background: 202 24% 8%;
+    --foreground: 190 18% 92%;
+    --card: 202 21% 11%;
+    --card-foreground: 190 18% 92%;
+    --primary: 182 48% 62%;
+    --primary-foreground: 202 45% 9%;
+    --secondary: 201 17% 17%;
+    --secondary-foreground: 190 18% 92%;
+    --muted: 201 17% 17%;
+    --muted-foreground: 197 12% 66%;
+    --accent: 200 18% 20%;
+    --accent-foreground: 190 18% 92%;
+    --destructive: 6 82% 70%;
+    --destructive-foreground: 202 45% 9%;
+    --success: 152 48% 62%;
+    --warning: 27 88% 67%;
+    --cite: 46 60% 24%;
+    --cite-foreground: 48 95% 80%;
+    --border: 200 15% 21%;
+    --input: 200 12% 38%;
+    --ring: 182 48% 62%;
   }
-}
 
-@layer base {
   * {
     @apply border-border;
   }
 
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
   body {
     @apply bg-background text-foreground;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring ring-offset-1 ring-offset-background;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+}
+
+@layer components {
+  .select-control {
+    @apply h-9 min-w-0 rounded-md border border-input bg-card px-2.5 text-sm text-foreground disabled:opacity-50;
+  }
+
+  /* Cited lines in the source viewer, marked like a highlighter pen */
+  .cited-line {
+    background: hsl(var(--cite) / 0.55);
+  }
+
+  .cited-line-edge {
+    width: 3px !important;
+    margin-left: 3px;
+    background: hsl(var(--cite-foreground));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

@@ -1,5 +1,4 @@
 import {
-  Activity,
   BookOpenText,
   Code2,
   FolderGit2,
@@ -11,7 +10,7 @@ import {
   Sun,
   TerminalSquare,
 } from "lucide-react";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
@@ -31,7 +30,7 @@ export function AppShell() {
   const navigate = useNavigate();
   const { theme, toggleTheme } = useThemeStore();
   const { user, clearAuth } = useAuthStore();
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
 
   async function handleLogout() {
     try {
@@ -44,98 +43,121 @@ export function AppShell() {
     }
   }
 
+  // One set of controls: a bar above the page on phones, a sidebar from `md` up
   return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground">
-      <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b bg-card/80 px-4 backdrop-blur">
-        <div className="flex items-center gap-3">
+    <div className="flex h-dvh flex-col md:flex-row">
+      <aside
+        className={cn(
+          "flex shrink-0 flex-wrap items-center border-b bg-card md:flex-col md:flex-nowrap md:items-stretch md:border-b-0 md:border-r",
+          collapsed ? "md:w-[60px]" : "md:w-56",
+        )}
+      >
+        <div
+          className={cn(
+            "flex h-14 min-w-0 flex-1 items-center gap-2 px-3 md:flex-none",
+            collapsed && "md:justify-center md:px-0",
+          )}
+        >
+          <span
+            className={cn(
+              "flex min-w-0 flex-1 items-center gap-2 font-semibold tracking-tight",
+              collapsed && "md:hidden",
+            )}
+          >
+            <TerminalSquare className="h-5 w-5 shrink-0 text-primary" aria-hidden />
+            <span className="truncate">Repo Explainer</span>
+          </span>
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => setSidebarCollapsed((c) => !c)}
-            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="hidden md:inline-flex"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           >
-            {sidebarCollapsed ? (
+            {collapsed ? (
               <PanelLeftOpen className="h-4 w-4" />
             ) : (
               <PanelLeftClose className="h-4 w-4" />
             )}
           </Button>
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary/15 text-primary">
-              <TerminalSquare className="h-4 w-4" />
-            </div>
-            <div>
-              <span className="text-sm font-semibold tracking-tight">Repo Explainer</span>
-              <span className="ml-2 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                v0.2
-              </span>
-            </div>
-          </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <nav
+          className="order-last flex w-full gap-1 px-2 pb-2 md:order-none md:flex-1 md:flex-col"
+          aria-label="Primary navigation"
+        >
+          {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              title={label}
+              aria-label={label}
+              className={({ isActive }) =>
+                cn(
+                  "flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition-colors sm:flex-row sm:gap-3 sm:px-3 sm:text-sm md:h-9 md:flex-none",
+                  !collapsed && "md:justify-start",
+                  isActive
+                    ? "bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )
+              }
+            >
+              <Icon className="h-4 w-4 shrink-0" aria-hidden />
+              <span className={cn("truncate", collapsed && "md:hidden")}>
+                {label}
+              </span>
+            </NavLink>
+          ))}
+        </nav>
+
+        <div
+          className={cn(
+            "flex items-center gap-1 px-2 md:border-t md:py-2",
+            collapsed && "md:flex-col",
+          )}
+        >
           {user && (
-            <div className="hidden items-center gap-2 rounded-md border px-2.5 py-1 text-xs text-muted-foreground sm:flex">
-              <Activity className="h-3.5 w-3.5 text-primary" />
-              <span className="font-medium text-foreground">{user.name}</span>
-              <span className="text-muted-foreground">({user.email})</span>
-            </div>
+            <span
+              className={cn(
+                "hidden min-w-0 flex-1 px-1.5 text-[13px] leading-tight",
+                !collapsed && "md:block",
+              )}
+            >
+              <span className="block truncate font-medium">{user.name}</span>
+              <span className="block truncate text-xs text-muted-foreground" title={user.email}>
+                {user.email}
+              </span>
+            </span>
           )}
           <Button
-            variant="outline"
+            variant="ghost"
             size="icon"
             onClick={toggleTheme}
             aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+            title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
           >
             {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </Button>
           <Button
-            variant="outline"
-            size="sm"
+            variant="ghost"
+            size="icon"
             onClick={() => void handleLogout()}
             aria-label="Sign out"
+            title="Sign out"
           >
             <LogOut className="h-4 w-4" />
-            <span className="hidden sm:inline">Sign out</span>
           </Button>
         </div>
-      </header>
+      </aside>
 
-      <div className="flex flex-1">
-        <aside
-          className={cn(
-            "border-r bg-card/40 transition-all duration-150",
-            sidebarCollapsed ? "w-16" : "w-56",
-          )}
+      <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        <Suspense
+          fallback={<p className="p-6 text-sm text-muted-foreground">Loading page...</p>}
         >
-          <nav className="flex flex-col gap-1 p-2" aria-label="Primary navigation">
-            {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
-              <NavLink
-                key={to}
-                to={to}
-                end={end}
-                className={({ isActive }) =>
-                  cn(
-                    "flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors",
-                    isActive
-                      ? "bg-primary/15 text-primary"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                    sidebarCollapsed && "justify-center px-2",
-                  )
-                }
-                title={sidebarCollapsed ? label : undefined}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                {!sidebarCollapsed && <span>{label}</span>}
-              </NavLink>
-            ))}
-          </nav>
-        </aside>
-
-        <main className="flex-1 overflow-y-auto p-6">
           <Outlet />
-        </main>
-      </div>
+        </Suspense>
+      </main>
     </div>
   );
 }

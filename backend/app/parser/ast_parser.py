@@ -74,6 +74,26 @@ def parse_source_file(*, language: str, file_path: str, content: str) -> ParsedF
     return ParsedFile(imports=[], symbols=[])
 
 
+_JS_FUNCTION_TYPES = {"arrow_function", "function_expression", "generator_function"}
+
+
+def _js_function_value(node: Node | None) -> Node | None:
+    """Return `node` if it is a function, or a wrapper call around one (e.g. `memo(() => ...)`)."""
+    if node is None:
+        return None
+    if node.type in _JS_FUNCTION_TYPES:
+        return node
+    if node.type == "call_expression":
+        callee = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        # Only direct wrappers count; `items.map(() => ...)` is a computed value, not a function
+        if callee is not None and arguments is not None and arguments.named_children:
+            name = (callee.text or b"").decode("utf-8", errors="replace").rsplit(".", 1)[-1]
+            if name in {"memo", "forwardRef", "useCallback", "asyncHandler", "debounce"}:
+                return _js_function_value(arguments.named_children[0])
+    return None
+
+
 def _extract_python(root: Node, source_bytes: bytes, lines: list[str]) -> ParsedFile:
     imports: list[str] = []
     symbols: list[ExtractedSymbol] = []
@@ -183,6 +203,42 @@ def _extract_js_ts(root: Node, source_bytes: bytes, lines: list[str]) -> ParsedF
                 m_name_node = member.child_by_field_name("name")
                 m_name = _node_text(source_bytes, m_name_node) if m_name_node else "<method>"
                 add_symbol(name=m_name, symbol_type="method", parent=class_name, outer_node=member)
+            elif member.type in {"field_definition", "public_field_definition"}:
+                # Class fields holding functions: `handleClick = () => {...}`
+                m_name_node = member.child_by_field_name("name") or member.child_by_field_name(
+                    "property"
+                )
+                if m_name_node is not None and _js_function_value(
+                    member.child_by_field_name("value")
+                ):
+                    add_symbol(
+                        name=_node_text(source_bytes, m_name_node),
+                        symbol_type="method",
+                        parent=class_name,
+                        outer_node=member,
+                    )
+
+    def handle_assignment(statement: Node) -> None:
+        """Index `res.send = function () {}`, `module.exports = ...` and similar assignments."""
+        node = statement.named_children[0] if statement.named_children else None
+        targets: list[str] = []
+        while node is not None and node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            if left is not None:
+                targets.append(_node_text(source_bytes, left))
+            node = node.child_by_field_name("right")
+        if not targets or node is None:
+            return
+        # In `exports = module.exports = fn`, or `app.del = app.delete = fn`, the last name is used
+        if node.type == "class":
+            handle_class(node, statement)
+        elif _js_function_value(node) is not None:
+            add_symbol(
+                name=targets[-1],
+                symbol_type="function",
+                parent=None,
+                outer_node=statement,
+            )
 
     def handle_declaration(decl_node: Node, outer_node: Node) -> None:
         if decl_node.type in {"class_declaration", "abstract_class_declaration"}:
@@ -201,11 +257,7 @@ def _extract_js_ts(root: Node, source_bytes: bytes, lines: list[str]) -> ParsedF
                 if child.type == "variable_declarator":
                     val_node = child.child_by_field_name("value")
                     name_node = child.child_by_field_name("name")
-                    if (
-                        val_node is not None
-                        and val_node.type in {"arrow_function", "function_expression"}
-                        and name_node is not None
-                    ):
+                    if _js_function_value(val_node) is not None and name_node is not None:
                         add_symbol(
                             name=_node_text(source_bytes, name_node),
                             symbol_type="function",
@@ -218,8 +270,15 @@ def _extract_js_ts(root: Node, source_bytes: bytes, lines: list[str]) -> ParsedF
             imports.append(_node_text(source_bytes, node).strip())
         elif node.type == "export_statement":
             decl = node.child_by_field_name("declaration")
+            default_value = node.child_by_field_name("value")
             if decl is not None:
                 handle_declaration(decl, node)
+            elif _js_function_value(default_value) is not None:
+                add_symbol(name="default", symbol_type="function", parent=None, outer_node=node)
+            elif default_value is not None and default_value.type == "class":
+                handle_class(default_value, node)
+        elif node.type == "expression_statement":
+            handle_assignment(node)
         else:
             handle_declaration(node, node)
 

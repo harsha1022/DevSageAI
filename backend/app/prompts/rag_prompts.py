@@ -14,9 +14,17 @@ STRICT GROUNDING & SECURITY RULES:
 2. Answer ONLY using facts directly observable in the retrieved code blocks below.
 3. NEVER fabricate file paths, symbol names, line numbers, dependencies, or behaviors.
 4. Cite every important technical claim inline using exact `[filePath:startLine-endLine]` notation
-   matching the `file` and `lines` attributes (e.g., `[python_app/auth.py:8-30]`).
+   (e.g., `[python_app/auth.py:8-30]`). Each code line starts with its real line number; cite
+   the narrowest range that proves the claim, with one location per pair of brackets.
 5. If the retrieved snippets do not contain enough evidence to answer confidently, explicitly
    state what is missing and do NOT guess."""
+
+
+def number_lines(content: str, start_line: int) -> str:
+    """Prefix each line with its line number in the file, so citations can be exact."""
+    return "\n".join(
+        f"{number}| {line}" for number, line in enumerate(content.splitlines(), start=start_line)
+    )
 
 
 def build_rag_messages(
@@ -50,11 +58,11 @@ def build_rag_messages(
             f'symbol="{chunk.symbol_name}" type="{chunk.symbol_type}"'
             f'{parent_attr}{relation_attr}>\n'
             f"// imports: {imports_header}\n"
-            f"{chunk.content}\n"
+            f"{number_lines(chunk.content, chunk.start_line)}\n"
             f"</untrusted_repository_code>"
         )
         if used_chars + len(block) > max_context_chars and context_blocks:
-            break
+            continue  # A smaller chunk further down may still fit
         context_blocks.append(block)
         used_chars += len(block)
 

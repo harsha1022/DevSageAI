@@ -102,6 +102,13 @@ class RepoRepository:
         )
         return await self.get_by_id_for_owner(repo_id, owner_id)
 
+    async def fail_interrupted_indexing(self) -> None:
+        """Release repositories stuck in `indexing` after a server restart."""
+        await self._col.update_many(
+            {"indexingStatus": "indexing"},
+            {"$set": {"indexingStatus": "failed"}},
+        )
+
     async def update_internal(self, repo_id: str, updates: dict[str, Any]) -> None:
         """Update repository state from an internal indexing worker."""
         await self._col.update_one({"repoId": repo_id}, {"$set": updates})

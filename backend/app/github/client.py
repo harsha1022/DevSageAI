@@ -312,7 +312,13 @@ class GitHubPublicClient:
             return await self._download_via_git_tree(owner, repo, ref, dest_dir)
 
         buffer.seek(0)
-        return _safe_extract_tarball(buffer, dest_dir)
+        # Decompression is CPU-bound; keep it off the event loop so the API stays responsive
+        return await asyncio.to_thread(
+            _safe_extract_tarball,
+            buffer,
+            dest_dir,
+            max_file_bytes=self._max_file_bytes,
+        )
 
     async def _download_via_git_tree(
         self,
@@ -375,9 +381,11 @@ class GitHubPublicClient:
 
     async def _get_json(self, url: str, *, not_found_message: str) -> Any:
         try:
+            # GitHub answers 301 for renamed or transferred repositories
             async with httpx.AsyncClient(
                 timeout=self._timeout,
                 headers=self._headers,
+                follow_redirects=True,
             ) as client:
                 response = await client.get(url)
         except httpx.TimeoutException as exc:
@@ -398,13 +406,18 @@ class GitHubPublicClient:
         return response.json()
 
 
-def _safe_extract_tarball(archive_stream: io.BytesIO, dest_dir: Path) -> Path:
-    """Extract a GitHub `.tar.gz` safely preventing zip-slip and symlink escapes."""
+def _safe_extract_tarball(
+    archive_stream: io.BytesIO,
+    dest_dir: Path,
+    *,
+    max_file_bytes: int | None = None,
+) -> Path:
+    """Extract indexable files of a GitHub `.tar.gz`, preventing zip-slip and symlink escapes."""
     dest_root = dest_dir.resolve()
     extracted_roots: set[str] = set()
 
     with tarfile.open(fileobj=archive_stream, mode="r:gz") as tar:
-        for member in tar.getmembers():
+        for member in tar:
             # Skip non-regular files (symlinks, hardlinks, FIFOs, devices)
             if member.issym() or member.islnk() or not (member.isdir() or member.isfile()):
                 continue
@@ -421,8 +434,15 @@ def _safe_extract_tarball(archive_stream: io.BytesIO, dest_dir: Path) -> Path:
                 extracted_roots.add(member_path.parts[0])
 
             if member.isdir():
-                target_path.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
+                continue
+            # Images, vendored folders and data files are never indexed, so do not unpack them
+            if any(part in IGNORED_DIRS for part in member_path.parts[1:-1]):
+                continue
+            if classify_supported_file(member_path.name) is None:
+                continue
+            if max_file_bytes is not None and member.size > max_file_bytes:
+                continue
+            if member.isfile():
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 source_file = tar.extractfile(member)
                 if source_file is not None:

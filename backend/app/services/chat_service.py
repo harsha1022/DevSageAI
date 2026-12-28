@@ -10,10 +10,14 @@ from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, DevSageError, NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.prompts.rag_prompts import build_rag_messages
-from app.repositories.chunk_repository import ChunkRepository
+from app.repositories.chunk_repository import ChunkRepository, tokenize_code_query
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.repo_repository import RepoRepository
-from app.retrieval.citation_validator import ValidatedAnswer, validate_citations
+from app.retrieval.citation_validator import (
+    ValidatedAnswer,
+    extract_cited_paths,
+    validate_citations,
+)
 from app.retrieval.hybrid_retriever import HybridRetriever
 from app.schemas.chat import (
     ChatRequest,
@@ -29,10 +33,20 @@ from app.services.llm_provider import LLMProvider
 
 logger = get_logger(__name__)
 
+_SHORT_FOLLOW_UP_TOKENS = 3
+
 _NO_EVIDENCE_ANSWER = (
     "I could not find relevant indexed code in this repository commit for your question. "
     "Try specifying a symbol, function, class name, or file path, or relax any active filters."
 )
+
+
+def _retrieval_query(question: str, history: list[dict[str, Any]]) -> str:
+    """Add the previous question to a short follow-up such as "how is it tested?"."""
+    if len(tokenize_code_query(question)) > _SHORT_FOLLOW_UP_TOKENS:
+        return question
+    previous = [str(turn["content"]) for turn in history if turn.get("role") == "user"]
+    return f"{previous[-1]}\n{question}" if previous else question
 
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
@@ -88,7 +102,8 @@ class ChatService:
             if conv_doc is None or conv_doc.get("repoId") != payload.repo_id:
                 raise NotFoundError("Conversation not found")
         else:
-            conv_doc = await self._conv_repo.create_conversation(
+            # Saved together with the first answer, so failed requests leave no empty history
+            conv_doc = self._conv_repo.new_conversation(
                 user_id=user_id,
                 repo_id=payload.repo_id,
                 commit_sha=commit_sha,
@@ -113,11 +128,9 @@ class ChatService:
         chunks, filter_note = await self._retrieve_chunks_with_filter_fallback(
             repo_id=payload.repo_id,
             commit_sha=commit_sha,
-            question=payload.message,
+            question=_retrieval_query(payload.message, conv_doc["messages"]),
             filters=payload.filters,
         )
-        file_map = await self._chunk_repo.get_file_metadata_map(payload.repo_id, commit_sha)
-
         if not chunks:
             validated = ValidatedAnswer(
                 answer=_NO_EVIDENCE_ANSWER,
@@ -140,15 +153,11 @@ class ChatService:
                 if filter_note
                 else llm_response.content
             )
-            validated = validate_citations(
-                answer_text=raw_answer,
-                file_metadata_map=file_map,
-                retrieved_chunks=chunks,
-            )
+            validated = await self._validate(payload.repo_id, commit_sha, raw_answer, chunks)
 
         assistant_msg_id = await self._persist_turn(
-            conversation_id=conversation_id,
-            user_id=user_id,
+            conversation=conv_doc,
+            is_new=payload.conversation_id is None,
             commit_sha=commit_sha,
             question=payload.message,
             validated=validated,
@@ -186,7 +195,7 @@ class ChatService:
             chunks, filter_note = await self._retrieve_chunks_with_filter_fallback(
                 repo_id=payload.repo_id,
                 commit_sha=commit_sha,
-                question=payload.message,
+                question=_retrieval_query(payload.message, conv_doc["messages"]),
                 filters=payload.filters,
             )
             yield _format_sse(
@@ -197,8 +206,6 @@ class ChatService:
                     "chunks": [c.model_dump() for c in chunks],
                 },
             )
-
-            file_map = await self._chunk_repo.get_file_metadata_map(payload.repo_id, commit_sha)
 
             if not chunks:
                 yield _format_sse("token", {"delta": _NO_EVIDENCE_ANSWER})
@@ -228,10 +235,8 @@ class ChatService:
                     yield _format_sse("token", {"delta": delta})
 
                 yield _format_sse("status", {"stage": "validating"})
-                validated = validate_citations(
-                    answer_text="".join(raw_parts),
-                    file_metadata_map=file_map,
-                    retrieved_chunks=chunks,
+                validated = await self._validate(
+                    payload.repo_id, commit_sha, "".join(raw_parts), chunks
                 )
 
             yield _format_sse(
@@ -245,8 +250,8 @@ class ChatService:
             )
 
             assistant_msg_id = await self._persist_turn(
-                conversation_id=conversation_id,
-                user_id=user_id,
+                conversation=conv_doc,
+                is_new=payload.conversation_id is None,
                 commit_sha=commit_sha,
                 question=payload.message,
                 validated=validated,
@@ -393,11 +398,30 @@ class ChatService:
 
         return [], None
 
+    async def _validate(
+        self,
+        repo_id: str,
+        commit_sha: str,
+        answer_text: str,
+        chunks: list[RetrievedChunk],
+    ) -> ValidatedAnswer:
+        """Check citations, loading only the files that the answer mentions."""
+        file_map = await self._chunk_repo.get_file_metadata_map(
+            repo_id,
+            commit_sha,
+            paths=extract_cited_paths(answer_text),
+        )
+        return validate_citations(
+            answer_text=answer_text,
+            file_metadata_map=file_map,
+            retrieved_chunks=chunks,
+        )
+
     async def _persist_turn(
         self,
         *,
-        conversation_id: str,
-        user_id: str,
+        conversation: dict[str, Any],
+        is_new: bool,
         commit_sha: str,
         question: str,
         validated: ValidatedAnswer,
@@ -424,8 +448,8 @@ class ChatService:
             "createdAt": now,
         }
         await self._conv_repo.append_messages(
-            conversation_id=conversation_id,
-            user_id=user_id,
+            conversation=conversation,
+            is_new=is_new,
             new_messages=[user_msg, assistant_msg],
             commit_sha=commit_sha,
         )

@@ -2,6 +2,8 @@
 
 import math
 import re
+from collections.abc import Callable
+from itertools import zip_longest
 from typing import Any
 
 from pymongo import ASCENDING
@@ -44,6 +46,26 @@ _STOPWORDS: frozenset[str] = frozenset(
         "explain",
         "find",
         "show",
+        "do",
+        "can",
+        "you",
+        "we",
+        "my",
+        "me",
+        "its",
+        "there",
+        "about",
+        "used",
+        "use",
+        "like",
+        "such",
+        "happens",
+        "who",
+        "why",
+        "was",
+        "were",
+        "has",
+        "have",
     }
 )
 
@@ -62,13 +84,23 @@ def tokenize_code_query(text: str) -> list[str]:
     return tokens
 
 
+def stem_token(token: str) -> str:
+    """Strip common English endings so `signed` and `cookies` match `sign` and `cookie`."""
+    for suffix in ("ing", "ed"):
+        if token.endswith(suffix) and len(token) - len(suffix) >= 4:
+            return token[: -len(suffix)]
+    if token.endswith("s") and not token.endswith("ss") and len(token) >= 5:
+        return token[:-1]
+    return token
+
+
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two equal-length vectors."""
     if not a or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
+    dot = math.sumprod(a, b)
+    norm_a = math.sqrt(math.sumprod(a, a))
+    norm_b = math.sqrt(math.sumprod(b, b))
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return dot / (norm_a * norm_b)
@@ -125,13 +157,45 @@ class ChunkRepository:
         if chunk_docs:
             await self._chunks.insert_many(chunk_docs)
 
+    async def delete_other_commits(self, *, repo_id: str, commit_sha: str) -> None:
+        """Drop index data of superseded commits, which nothing reads once `commit_sha` is live."""
+        query = {"repoId": repo_id, "commitSha": {"$ne": commit_sha}}
+        await self._files.delete_many(query)
+        await self._chunks.delete_many(query)
+
+    async def is_index_current(
+        self,
+        *,
+        repo_id: str,
+        commit_sha: str,
+        index_version: int,
+        embedding_model: str | None,
+    ) -> bool:
+        """Return True when every chunk of a commit was built and embedded the current way."""
+        base = {"repoId": repo_id, "commitSha": commit_sha}
+        total = await self._chunks.count_documents(base)
+        if total == 0:
+            return False
+        wanted: dict[str, Any] = {**base, "indexVersion": index_version}
+        if embedding_model is not None:
+            wanted["embeddingModel"] = embedding_model
+        return await self._chunks.count_documents(wanted) == total
+
     async def get_file_metadata_map(
         self,
         repo_id: str,
         commit_sha: str,
+        *,
+        paths: set[str] | None = None,
+        include_content: bool = True,
     ) -> dict[str, dict[str, Any]]:
-        """Return `{filePath: doc}` for an existing indexed commit."""
-        cursor = self._files.find({"repoId": repo_id, "commitSha": commit_sha})
+        """Return `{filePath: doc}` for an indexed commit, optionally only for `paths`."""
+        query: dict[str, Any] = {"repoId": repo_id, "commitSha": commit_sha}
+        if paths is not None:
+            if not paths:
+                return {}
+            query["filePath"] = {"$in": sorted(paths)}
+        cursor = self._files.find(query, None if include_content else {"content": 0})
         result: dict[str, dict[str, Any]] = {}
         async for doc in cursor:
             result[str(doc["filePath"])] = doc
@@ -141,9 +205,14 @@ class ChunkRepository:
         self,
         repo_id: str,
         commit_sha: str,
+        *,
+        include_embeddings: bool = True,
     ) -> list[dict[str, Any]]:
         """Return all chunks for a `(repoId, commitSha)`."""
-        cursor = self._chunks.find({"repoId": repo_id, "commitSha": commit_sha})
+        cursor = self._chunks.find(
+            {"repoId": repo_id, "commitSha": commit_sha},
+            None if include_embeddings else {"embedding": 0},
+        )
         return [doc async for doc in cursor]
 
     async def list_files(
@@ -181,7 +250,8 @@ class ChunkRepository:
     ) -> list[dict[str, Any]]:
         """Fetch ordered code chunks for a specific file and commit."""
         cursor = self._chunks.find(
-            {"repoId": repo_id, "commitSha": commit_sha, "filePath": file_path}
+            {"repoId": repo_id, "commitSha": commit_sha, "filePath": file_path},
+            {"embedding": 0},
         ).sort("startLine", ASCENDING)
         return [doc async for doc in cursor]
 
@@ -227,7 +297,9 @@ class ChunkRepository:
                 async for doc in cursor:
                     if _matches_filters(doc, filters):
                         atlas_results.append((doc, float(doc.get("score", 0.0))))
-                return atlas_results[:limit]
+                # A missing search index yields no rows rather than an error, so fall through
+                if atlas_results:
+                    return atlas_results[:limit]
             except OperationFailure:
                 # Local standalone mongod does not support Atlas $vectorSearch
                 pass
@@ -240,7 +312,7 @@ class ChunkRepository:
                 continue
             emb = doc.get("embedding")
             if isinstance(emb, list) and emb:
-                sim = cosine_similarity(query_vector, [float(v) for v in emb])
+                sim = cosine_similarity(query_vector, emb)
                 if sim > 0.0:
                     cleaned = dict(doc)
                     cleaned.pop("embedding", None)
@@ -303,7 +375,8 @@ class ChunkRepository:
                 async for doc in cursor:
                     if _matches_filters(doc, filters):
                         atlas_results.append((doc, float(doc.get("score", 0.0))))
-                return atlas_results[:limit]
+                if atlas_results:
+                    return atlas_results[:limit]
             except OperationFailure:
                 pass
 
@@ -312,16 +385,8 @@ class ChunkRepository:
             _build_base_query(repo_id, commit_sha, filters),
             {"embedding": 0},
         )
-        scored: list[tuple[dict[str, Any], float]] = []
-        async for doc in fallback_cursor:
-            if not _matches_filters(doc, filters):
-                continue
-            score = _score_keyword_match(doc, tokens)
-            if score > 0.0:
-                scored.append((doc, score))
-
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:limit]
+        docs = [doc async for doc in fallback_cursor if _matches_filters(doc, filters)]
+        return _rank_by_keywords(docs, tokens)[:limit]
 
     async def list_fallback_chunks(
         self,
@@ -375,7 +440,21 @@ class ChunkRepository:
             {"embedding": 0},
         )
 
-        related: list[tuple[dict[str, Any], str]] = []
+        # Compile once: the scan visits every chunk of the commit
+        reference_re = (
+            re.compile(
+                r"(?<!\w)(?:"
+                + "|".join(re.escape(name) for name in sorted(target_symbols))
+                + r")(?!\w)"
+            )
+            if target_symbols
+            else None
+        )
+        by_relation: dict[str, list[dict[str, Any]]] = {
+            "parent_class": [],
+            "caller_or_reference": [],
+            "related_test": [],
+        }
         async for doc in cursor:
             chunk_id = str(doc.get("chunkId", ""))
             if chunk_id in exclude_chunk_ids:
@@ -386,49 +465,84 @@ class ChunkRepository:
             is_test = bool(doc.get("isTest", False))
 
             if sym in target_parents:
-                related.append((doc, "parent_class"))
-            elif is_test and any(name in content or name in sym for name in target_symbols):
-                related.append((doc, "related_test"))
-            elif not is_test and any(
-                re.search(rf"\b{re.escape(name)}\b", content) for name in target_symbols
-            ):
-                related.append((doc, "caller_or_reference"))
+                by_relation["parent_class"].append(doc)
+            elif reference_re is not None and reference_re.search(content):
+                by_relation["related_test" if is_test else "caller_or_reference"].append(doc)
 
-            if len(related) >= limit:
-                break
+        # Take one of each kind in turn so a common name cannot crowd out the parent or the tests
+        related: list[tuple[dict[str, Any], str]] = []
+        for group in zip_longest(*by_relation.values()):
+            for relation, match in zip(by_relation, group, strict=True):
+                if match is not None:
+                    related.append((match, relation))
+        return related[:limit]
 
-        return related
+
+def _token_matcher(token: str) -> Callable[[str, str], int]:
+    """Return a counter for `token` taking the original text and its lowercase form."""
+    stem = stem_token(token)
+    if len(stem) >= 4:
+        return lambda _text, lowered: lowered.count(stem)
+    # Short tokens such as `ip` or `db` must be whole words, or they match inside `description`
+    pattern = re.compile(
+        rf"(?<![A-Za-z])(?:{re.escape(stem)}|{re.escape(stem.upper())}|"
+        rf"{re.escape(stem.capitalize())})(?![a-z])"
+        rf"|(?<=[a-z]){re.escape(stem.capitalize())}(?![a-z])"
+    )
+    return lambda text, _lowered: len(pattern.findall(text))
 
 
-def _score_keyword_match(doc: dict[str, Any], tokens: list[str]) -> float:
-    symbol_lower = str(doc.get("symbolName", "")).lower()
-    parent_lower = str(doc.get("parentSymbol") or "").lower()
-    path_lower = str(doc.get("filePath", "")).lower()
-    content_lower = str(doc.get("content", "")).lower()
-    imports_lower = " ".join(str(i).lower() for i in doc.get("imports", []))
+def _rank_by_keywords(
+    docs: list[dict[str, Any]],
+    tokens: list[str],
+) -> list[tuple[dict[str, Any], float]]:
+    """Rank chunks BM25-style: rare query words count more, long chunks do not win by length."""
+    if not docs:
+        return []
+    unique_tokens = list({stem_token(t): t for t in reversed(tokens)}.values())
+    matchers = [_token_matcher(token) for token in unique_tokens]
+    lengths = [max(1, len(str(doc.get("content", "")))) for doc in docs]
+    average_length = sum(lengths) / len(lengths)
 
-    score = 0.0
-    matched_tokens = 0
-    for token in tokens:
-        token_score = 0.0
-        if token == symbol_lower:
-            token_score += 5.0
-        elif token in symbol_lower:
-            token_score += 3.0
-        if token in parent_lower:
-            token_score += 2.0
-        if token in path_lower:
-            token_score += 2.0
-        if token in imports_lower:
-            token_score += 1.0
-        if token in content_lower:
-            token_score += 1.0 + min(2.0, content_lower.count(token) * 0.25)
+    frequencies: list[list[float]] = []
+    document_counts = [0] * len(matchers)
+    for doc in docs:
+        content = str(doc.get("content", ""))
+        fields = (
+            (str(doc.get("symbolName", "")).split("#part", 1)[0], 4.0),
+            (str(doc.get("parentSymbol") or ""), 1.5),
+            (str(doc.get("filePath", "")), 2.0),
+            (content, 1.0),
+        )
+        lowered = [(text, text.lower(), weight) for text, weight in fields]
+        row = [
+            sum(weight * min(count(text, low), 10) for text, low, weight in lowered)
+            for count in matchers
+        ]
+        frequencies.append(row)
+        for index, value in enumerate(row):
+            if value > 0:
+                document_counts[index] += 1
 
-        if token_score > 0.0:
-            matched_tokens += 1
-            score += token_score
+    rarity = [
+        math.log(1.0 + (len(docs) - count + 0.5) / (count + 0.5)) for count in document_counts
+    ]
+    wants_tests = any(stem_token(token) == "test" for token in tokens)
 
-    if matched_tokens == 0:
-        return 0.0
-    coverage_bonus = matched_tokens / len(tokens)
-    return score + coverage_bonus
+    scored: list[tuple[dict[str, Any], float]] = []
+    for doc, row, length in zip(docs, frequencies, lengths, strict=True):
+        saturation = 1.2 * (0.6 + 0.4 * length / average_length)
+        score = sum(
+            weight * value * 2.2 / (value + saturation)
+            for weight, value in zip(rarity, row, strict=True)
+        )
+        if score <= 0.0:
+            continue
+        coverage = sum(1 for value in row if value > 0) / len(row)
+        score *= 0.5 + 0.5 * coverage
+        if doc.get("isTest") and not wants_tests:
+            score *= 0.6
+        scored.append((doc, score))
+
+    scored.sort(key=lambda item: item[1], reverse=True)
+    return scored

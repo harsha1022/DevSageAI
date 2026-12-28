@@ -1,5 +1,6 @@
 """Hybrid retrieval (Vector + Keyword + RRF + Reranking + Related Context Expansion)."""
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -7,7 +8,7 @@ from app.core.config import Settings
 from app.core.exceptions import ExternalServiceError
 from app.core.logging import get_logger
 from app.embeddings.provider import EmbeddingProvider
-from app.repositories.chunk_repository import ChunkRepository, tokenize_code_query
+from app.repositories.chunk_repository import ChunkRepository, stem_token, tokenize_code_query
 from app.schemas.chat import RetrievalFilters, RetrievedChunk
 
 logger = get_logger(__name__)
@@ -51,33 +52,23 @@ class HybridRetriever:
         k = top_k or self._settings.retrieval_top_k
         candidate_limit = max(k * 2, 12)
 
-        vector_hits: list[tuple[dict[str, Any], float]] = []
-        if self._embedder.is_configured:
-            try:
-                query_vector = await self._embedder.embed_query(query)
-                vector_hits = await self._chunk_repo.vector_search_chunks(
-                    repo_id=repo_id,
-                    commit_sha=commit_sha,
-                    query_vector=query_vector,
-                    filters=active_filters,
-                    limit=candidate_limit,
-                    index_name=self._settings.mongodb_vector_index_name,
-                )
-            except ExternalServiceError as exc:
-                logger.warning(
-                    "Embedding query unavailable (%s); falling back to keyword search",
-                    exc.message,
-                )
-        else:
-            logger.info("Embedding provider unconfigured; running keyword-only retrieval")
-
-        keyword_hits = await self._chunk_repo.keyword_search_chunks(
-            repo_id=repo_id,
-            commit_sha=commit_sha,
-            query_text=query,
-            filters=active_filters,
-            limit=candidate_limit,
-            index_name=self._settings.mongodb_text_index_name,
+        # Both searches are independent, so the embedding API call does not delay keyword search
+        vector_hits, keyword_hits = await asyncio.gather(
+            self._vector_hits(
+                repo_id=repo_id,
+                commit_sha=commit_sha,
+                query=query,
+                filters=active_filters,
+                limit=candidate_limit,
+            ),
+            self._chunk_repo.keyword_search_chunks(
+                repo_id=repo_id,
+                commit_sha=commit_sha,
+                query_text=query,
+                filters=active_filters,
+                limit=candidate_limit,
+                index_name=self._settings.mongodb_text_index_name,
+            ),
         )
 
         merged: dict[str, _MergedCandidate] = {}
@@ -124,9 +115,13 @@ class HybridRetriever:
         symbol_names: list[str] = []
         parent_symbols: list[str] = []
 
-        for item in candidates[:k]:
+        for item in candidates:
+            if len(primary_chunks) >= k:
+                break
             chunk_id = str(item.doc["chunkId"])
             seen_ids.add(chunk_id)
+            if _is_already_covered(item.doc, primary_chunks):
+                continue
             source: Literal["vector", "keyword", "hybrid"] = (
                 "hybrid"
                 if (item.from_vector and item.from_keyword)
@@ -136,7 +131,7 @@ class HybridRetriever:
             )
             sym = str(item.doc.get("symbolName", ""))
             parent = item.doc.get("parentSymbol")
-            if sym and not sym.endswith(".py"):
+            if sym and item.doc.get("symbolType") != "module":
                 symbol_names.append(sym.split("#part", 1)[0])
             if isinstance(parent, str) and parent:
                 parent_symbols.append(parent)
@@ -170,10 +165,50 @@ class HybridRetriever:
 
         return primary_chunks
 
+    async def _vector_hits(
+        self,
+        *,
+        repo_id: str,
+        commit_sha: str,
+        query: str,
+        filters: RetrievalFilters,
+        limit: int,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """Run vector search, or return nothing when embeddings are unavailable."""
+        if not self._embedder.is_configured:
+            logger.info("Embedding provider unconfigured; running keyword-only retrieval")
+            return []
+        try:
+            query_vector = await self._embedder.embed_query(query)
+        except ExternalServiceError as exc:
+            logger.warning(
+                "Embedding query unavailable (%s); falling back to keyword search",
+                exc.message,
+            )
+            return []
+        return await self._chunk_repo.vector_search_chunks(
+            repo_id=repo_id,
+            commit_sha=commit_sha,
+            query_vector=query_vector,
+            filters=filters,
+            limit=limit,
+            index_name=self._settings.mongodb_vector_index_name,
+        )
+
+
+def _is_already_covered(doc: dict[str, Any], chosen: list[RetrievedChunk]) -> bool:
+    """Return True if a higher-ranked chunk of the same file already includes these lines."""
+    start, end = int(doc["startLine"]), int(doc["endLine"])
+    return any(
+        chunk.file_path == doc["filePath"] and chunk.start_line <= start and end <= chunk.end_line
+        for chunk in chosen
+    )
+
 
 def _rerank_candidates(query: str, candidates: list[_MergedCandidate]) -> list[_MergedCandidate]:
     """Rerank merged RRF candidates using identifier overlap and structural signals."""
-    tokens = tokenize_code_query(query)
+    raw_tokens = tokenize_code_query(query)
+    tokens = list(dict.fromkeys(stem_token(tok) for tok in raw_tokens))
     if not tokens:
         candidates.sort(key=lambda item: item.rrf_score, reverse=True)
         return candidates
@@ -190,7 +225,8 @@ def _rerank_candidates(query: str, candidates: list[_MergedCandidate]) -> list[_
             for tok in tokens
             if tok in sym or tok in path or tok in content
         ) / len(tokens)
-        exact_symbol_bonus = 0.02 if any(tok == sym for tok in tokens) else 0.0
+        # `res.send` is indexed under its full name, so compare the last part as well
+        exact_symbol_bonus = 0.02 if {sym, sym.rsplit(".", 1)[-1]} & set(raw_tokens) else 0.0
         hybrid_bonus = 0.01 if (item.from_vector and item.from_keyword) else 0.0
         # Mildly prioritize implementation over tests unless query explicitly asks about tests
         test_penalty = -0.005 if (is_test and "test" not in tokens) else 0.0

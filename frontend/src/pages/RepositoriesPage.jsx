@@ -1,23 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertCircle,
   BookOpenText,
   Code2,
-  FolderGit2,
   GitBranch,
-  GitCommitHorizontal,
   MessageSquareCode,
-  Play,
   Plus,
   RefreshCw,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { ErrorNotice } from "@/components/ui/notice";
+import { formatLanguageLabel } from "@/lib/format";
 import {
   connectRepository,
   getRepositoryStatus,
@@ -27,14 +24,14 @@ import {
   updateBranch,
 } from "@/services/repositories";
 
-function statusVariant(status) {
-  if (status === "ready") return "success";
-  if (status === "indexing") return "default";
-  if (status === "failed") return "destructive";
-  return "warning";
-}
+const STATUS = {
+  ready: { label: "Ready", variant: "success" },
+  indexing: { label: "Indexing", variant: "default" },
+  failed: { label: "Indexing failed", variant: "destructive" },
+  pending: { label: "Not indexed", variant: "warning" },
+};
 
-function RepositoryCard({ repo, onChanged }) {
+function RepositoryRow({ repo, onChanged }) {
   const [selectedBranch, setSelectedBranch] = useState(repo.selected_branch);
 
   useEffect(() => {
@@ -68,6 +65,7 @@ function RepositoryCard({ repo, onChanged }) {
   const branchMutation = useMutation({
     mutationFn: (branch) => updateBranch(repo.repo_id, branch),
     onSuccess: () => onChanged(),
+    onError: () => setSelectedBranch(repo.selected_branch),
   });
 
   const indexMutation = useMutation({
@@ -78,142 +76,128 @@ function RepositoryCard({ repo, onChanged }) {
     },
   });
 
+  const commitSha = statusQuery.data?.current_commit_sha ?? repo.current_commit_sha;
+  const isIndexing = liveStatus === "indexing";
+  const languages = Object.entries(repo.languages).sort((x, y) => y[1] - x[1]);
+  const actionError = indexMutation.error ?? branchMutation.error ?? statusQuery.error;
+
   return (
-    <Card>
-      <CardHeader className="pb-3">
-        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <FolderGit2 className="h-4 w-4 text-primary" />
-              <CardTitle className="text-base">{repo.full_name}</CardTitle>
-              <Badge variant={statusVariant(liveStatus)}>{liveStatus}</Badge>
-            </div>
-            <CardDescription>
-              {repo.description || "No repository description provided."}
-            </CardDescription>
-          </div>
-
+    <li className="py-5">
+      <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+        <div className="min-w-0 max-w-[65ch]">
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void statusQuery.refetch()}
-              disabled={statusQuery.isFetching}
-            >
-              <RefreshCw
-                className={statusQuery.isFetching ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
-              />
-              Refresh
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => indexMutation.mutate()}
-              disabled={indexMutation.isPending || liveStatus === "indexing"}
-            >
-              <Play className="h-3.5 w-3.5" />
-              {liveStatus === "indexing" ? "Indexing..." : "Index Repository"}
-            </Button>
-            <Button asChild size="sm" variant="secondary">
-              <Link to={`/explain/${repo.repo_id}`}>
-                <BookOpenText className="h-3.5 w-3.5" />
-                Explain
-              </Link>
-            </Button>
-            <Button asChild size="sm" variant="outline">
-              <Link to={`/explorer/${repo.repo_id}`}>
-                <Code2 className="h-3.5 w-3.5" />
-                Explorer
-              </Link>
-            </Button>
-            <Button asChild size="sm" variant="outline">
-              <Link to={`/chat/${repo.repo_id}`}>
-                <MessageSquareCode className="h-3.5 w-3.5" />
-                Chat
-              </Link>
-            </Button>
+            <h2 className="break-all font-semibold">{repo.full_name}</h2>
+            <Badge variant={STATUS[liveStatus]?.variant}>
+              {STATUS[liveStatus]?.label ?? liveStatus}
+            </Badge>
           </div>
-        </div>
-      </CardHeader>
-
-      <CardContent className="space-y-3">
-        <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-          <div className="flex items-center gap-1.5">
-            <GitBranch className="h-3.5 w-3.5" />
-            <span>Branch:</span>
-            <select
-              aria-label={`Select branch for ${repo.full_name}`}
-              value={selectedBranch}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSelectedBranch(next);
-                branchMutation.mutate(next);
-              }}
-              className="rounded border border-input bg-background px-2 py-0.5 text-xs text-foreground"
-            >
-              {(branchesQuery.data?.length
-                ? branchesQuery.data
-                : [{ name: repo.selected_branch, protected: false }]
-              ).map((branch) => (
-                <option key={branch.name} value={branch.name}>
-                  {branch.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <GitCommitHorizontal className="h-3.5 w-3.5" />
-            <span>
-              Commit:{" "}
-              <code className="font-mono text-foreground">
-                {statusQuery.data?.current_commit_sha?.slice(0, 7) ||
-                  repo.current_commit_sha?.slice(0, 7) ||
-                  "not indexed"}
-              </code>
-            </span>
-          </div>
-
-          <span>Files: {repo.file_count}</span>
-          <span>Chunks: {repo.chunk_count}</span>
+          {repo.description && (
+            <p className="mt-0.5 text-sm text-muted-foreground">{repo.description}</p>
+          )}
         </div>
 
-        {Object.keys(repo.languages).length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {Object.entries(repo.languages).map(([lang, count]) => (
-              <Badge key={lang} variant="secondary" className="font-mono text-[11px]">
-                {lang}: {count}
-              </Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          {commitSha && (
+            <>
+              <Button asChild size="sm">
+                <Link to={`/explain/${repo.repo_id}`}>
+                  <BookOpenText className="h-4 w-4" />
+                  Explain
+                </Link>
+              </Button>
+              <Button asChild size="sm" variant="outline">
+                <Link to={`/explorer/${repo.repo_id}`}>
+                  <Code2 className="h-4 w-4" />
+                  Explorer
+                </Link>
+              </Button>
+              <Button asChild size="sm" variant="outline">
+                <Link to={`/chat/${repo.repo_id}`}>
+                  <MessageSquareCode className="h-4 w-4" />
+                  Chat
+                </Link>
+              </Button>
+            </>
+          )}
+          <Button
+            size="sm"
+            variant={commitSha ? "ghost" : "default"}
+            onClick={() => indexMutation.mutate()}
+            disabled={indexMutation.isPending || branchMutation.isPending || isIndexing}
+          >
+            <RefreshCw className={isIndexing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+            {isIndexing ? "Indexing..." : commitSha ? "Index again" : "Index Repository"}
+          </Button>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px] text-muted-foreground">
+        <span className="flex items-center gap-1.5">
+          <GitBranch className="h-3.5 w-3.5" aria-hidden />
+          <select
+            aria-label={`Select branch for ${repo.full_name}`}
+            value={selectedBranch}
+            disabled={isIndexing}
+            onChange={(e) => {
+              const next = e.target.value;
+              setSelectedBranch(next);
+              branchMutation.mutate(next);
+            }}
+            className="select-control h-7 max-w-[14rem] px-1.5 text-[13px]"
+          >
+            {(branchesQuery.data?.length
+              ? branchesQuery.data
+              : [{ name: repo.selected_branch, protected: false }]
+            ).map((branch) => (
+              <option key={branch.name} value={branch.name}>
+                {branch.name}
+              </option>
             ))}
-          </div>
+          </select>
+        </span>
+        {commitSha && (
+          <>
+            <span>
+              Commit <code className="font-mono">{commitSha.slice(0, 7)}</code>
+            </span>
+            <span>{repo.file_count.toLocaleString()} files</span>
+            <span>{repo.chunk_count.toLocaleString()} chunks</span>
+          </>
         )}
+        {languages.length > 0 && (
+          <span>
+            {languages.map(([lang, count]) => `${formatLanguageLabel(lang)} ${count}`).join(", ")}
+          </span>
+        )}
+      </div>
 
-        {latestJob && (liveStatus === "indexing" || liveStatus === "failed") && (
-          <div className="rounded-md border bg-background/60 p-2.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-medium">{latestJob.message}</span>
-              <span className="font-mono text-muted-foreground">{latestJob.progress}%</span>
-            </div>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
-              <div
-                className="h-full bg-primary transition-all"
-                style={{ width: `${Math.min(100, Math.max(0, latestJob.progress))}%` }}
-              />
-            </div>
-            {latestJob.error && <p className="mt-1.5 text-destructive">{latestJob.error}</p>}
+      {isIndexing && latestJob && (
+        <div className="mt-3 max-w-xl text-[13px]">
+          <div className="flex justify-between gap-3">
+            <span>{latestJob.message}</span>
+            <span className="tabular-nums text-muted-foreground">{latestJob.progress}%</span>
           </div>
-        )}
+          <div
+            role="progressbar"
+            aria-label={`Indexing ${repo.full_name}`}
+            aria-valuenow={latestJob.progress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-secondary"
+          >
+            <div
+              className="h-full bg-primary transition-[width] duration-500"
+              style={{ width: `${Math.min(100, Math.max(0, latestJob.progress))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
-        {(indexMutation.error || branchMutation.error) && (
-          <p className="text-xs text-destructive">
-            {indexMutation.error instanceof Error
-              ? indexMutation.error.message
-              : branchMutation.error instanceof Error
-                ? branchMutation.error.message
-                : "Repository action failed"}
-          </p>
-        )}
-      </CardContent>
-    </Card>
+      {liveStatus === "failed" && latestJob?.error && (
+        <ErrorNotice className="mt-3 max-w-xl">{latestJob.error}</ErrorNotice>
+      )}
+      {actionError && <ErrorNotice className="mt-3 max-w-xl">{actionError.message}</ErrorNotice>}
+    </li>
   );
 }
 
@@ -228,13 +212,18 @@ export function RepositoriesPage() {
     queryFn: () => listRepositories(1, 50),
   });
 
+  const refreshRepositories = useCallback(
+    () => void queryClient.invalidateQueries({ queryKey: ["repositories"] }),
+    [queryClient],
+  );
+
   const connectMutation = useMutation({
     mutationFn: connectRepository,
     onSuccess: () => {
       setRepoUrl("");
       setBranch("");
       setFormError(null);
-      void queryClient.invalidateQueries({ queryKey: ["repositories"] });
+      refreshRepositories();
     },
   });
 
@@ -256,89 +245,52 @@ export function RepositoriesPage() {
     formError || (connectMutation.error instanceof Error ? connectMutation.error.message : null);
 
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Repositories</h1>
-        <p className="text-sm text-muted-foreground">
-          Connect public GitHub repositories, choose a branch, and index source code with
-          Tree-sitter AST parsing.
-        </p>
+    <div className="mx-auto max-w-5xl px-4 py-7 md:px-8">
+      <h1 className="text-2xl font-semibold tracking-tight">Repositories</h1>
+
+      <section className="mt-5 rounded-lg border bg-card p-4">
+        <h2 className="text-sm font-semibold">Connect Public GitHub Repository</h2>
+        <form onSubmit={handleConnect} className="mt-3 flex flex-col gap-2 sm:flex-row">
+          <Input
+            aria-label="GitHub repository URL"
+            placeholder="https://github.com/pallets/flask or pallets/flask"
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            className="sm:flex-1"
+          />
+          <Input
+            aria-label="Optional branch"
+            placeholder="Branch (optional)"
+            value={branch}
+            onChange={(e) => setBranch(e.target.value)}
+            className="sm:w-44"
+          />
+          <Button type="submit" disabled={connectMutation.isPending}>
+            <Plus className="h-4 w-4" />
+            {connectMutation.isPending ? "Connecting..." : "Connect"}
+          </Button>
+        </form>
+        {connectError && <ErrorNotice className="mt-3">{connectError}</ErrorNotice>}
+      </section>
+
+      <div className="mt-3">
+        {reposQuery.isLoading ? (
+          <p className="py-6 text-sm text-muted-foreground">Loading connected repositories...</p>
+        ) : reposQuery.isError ? (
+          <ErrorNotice>{reposQuery.error.message}</ErrorNotice>
+        ) : reposQuery.data?.items.length > 0 ? (
+          <ul className="divide-y">
+            {reposQuery.data.items.map((repo) => (
+              <RepositoryRow key={repo.repo_id} repo={repo} onChanged={refreshRepositories} />
+            ))}
+          </ul>
+        ) : (
+          <p className="py-6 text-sm text-muted-foreground">
+            No repositories connected yet. Connect one above, then index it to explain, browse and
+            ask about its code.
+          </p>
+        )}
       </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Connect Public GitHub Repository</CardTitle>
-          <CardDescription>
-            Accepts <code>https://github.com/owner/repo</code> or <code>owner/repo</code>. Local
-            filesystem paths and arbitrary clone URLs are rejected.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleConnect} className="flex flex-col gap-3 sm:flex-row">
-            <Input
-              aria-label="GitHub repository URL"
-              placeholder="https://github.com/pallets/flask"
-              value={repoUrl}
-              onChange={(e) => setRepoUrl(e.target.value)}
-              className="flex-1"
-            />
-            <Input
-              aria-label="Optional branch"
-              placeholder="Branch (optional)"
-              value={branch}
-              onChange={(e) => setBranch(e.target.value)}
-              className="sm:w-48"
-            />
-            <Button type="submit" disabled={connectMutation.isPending}>
-              <Plus className="h-4 w-4" />
-              {connectMutation.isPending ? "Connecting..." : "Connect"}
-            </Button>
-          </form>
-
-          {connectError && (
-            <div
-              role="alert"
-              className="mt-3 flex items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-            >
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              <span>{connectError}</span>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {reposQuery.isLoading ? (
-        <Card>
-          <CardContent className="p-6 text-sm text-muted-foreground">
-            Loading connected repositories...
-          </CardContent>
-        </Card>
-      ) : reposQuery.isError ? (
-        <Card className="border-destructive/40 bg-destructive/10">
-          <CardContent className="p-4 text-sm text-destructive">
-            {reposQuery.error instanceof Error
-              ? reposQuery.error.message
-              : "Failed to load repositories"}
-          </CardContent>
-        </Card>
-      ) : reposQuery.data && reposQuery.data.items.length > 0 ? (
-        <div className="space-y-4">
-          {reposQuery.data.items.map((repo) => (
-            <RepositoryCard
-              key={repo.repo_id}
-              repo={repo}
-              onChanged={() => void queryClient.invalidateQueries({ queryKey: ["repositories"] })}
-            />
-          ))}
-        </div>
-      ) : (
-        <Card>
-          <CardContent className="p-8 text-center text-sm text-muted-foreground">
-            No repositories connected yet. Connect a public GitHub repository above to start
-            indexing.
-          </CardContent>
-        </Card>
-      )}
     </div>
   );
 }

@@ -1,6 +1,8 @@
 """Shared async HTTP helpers with bounded retries and provider error mapping."""
 
 import asyncio
+import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -37,6 +39,54 @@ def _retry_delay_seconds(response: httpx.Response, attempt: int) -> float:
     return float(0.5 * (2**attempt))
 
 
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+async def stream_sse_json(
+    *,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout_seconds: float,
+    max_retries: int,
+    provider_label: str,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield JSON events of an SSE response, retrying only until the stream has started."""
+    timeout = httpx.Timeout(timeout_seconds, read=120.0)
+    for attempt in range(max_retries + 1):
+        can_retry = attempt < max_retries
+        started = False
+        delay = 0.5 * (2**attempt)
+        try:
+            async with (
+                httpx.AsyncClient(timeout=timeout) as client,
+                client.stream("POST", url, headers=headers, json=payload) as response,
+            ):
+                if response.status_code in _RETRYABLE_STATUS and can_retry:
+                    delay = _retry_delay_seconds(response, attempt)
+                else:
+                    raise_for_provider_status(response.status_code, provider_label)
+                    async for line in response.aiter_lines():
+                        data = line[5:].strip() if line.startswith("data:") else ""
+                        if not data or data == "[DONE]":
+                            continue
+                        started = True
+                        yield json.loads(data)
+                    return
+        except httpx.TimeoutException as exc:
+            if started or not can_retry:
+                raise ExternalServiceError(
+                    f"{provider_label} streaming request timed out",
+                    status_code=504,
+                ) from exc
+        except httpx.HTTPError as exc:
+            if started or not can_retry:
+                raise ExternalServiceError(
+                    f"{provider_label} streaming error: {type(exc).__name__}"
+                ) from exc
+        await asyncio.sleep(delay)
+
+
 async def post_json_with_retry(
     *,
     url: str,
@@ -67,7 +117,7 @@ async def post_json_with_retry(
                 f"{provider_label} network error: {type(exc).__name__}"
             ) from exc
 
-        if response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
+        if response.status_code in _RETRYABLE_STATUS and attempt < max_retries:
             await asyncio.sleep(_retry_delay_seconds(response, attempt))
             continue
 

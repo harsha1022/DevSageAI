@@ -1,16 +1,14 @@
 """Configurable LLM chat providers (OpenAI and Gemini) with streaming and retries."""
 
-import json
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-import httpx
-
 from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, ExternalServiceError
-from app.core.http_utils import post_json_with_retry, raise_for_provider_status
+from app.core.http_utils import post_json_with_retry, stream_sse_json
 
 
 @dataclass(frozen=True)
@@ -72,6 +70,40 @@ class LLMProvider(ABC):
         """Yield incremental text tokens from the provider."""
 
 
+# These models reject `max_tokens`, and accept `temperature` only when reasoning is off
+_REASONING_MODEL_RE = re.compile(r"^(?:gpt-[5-9]|o\d)")
+_REASONING_OPTIONAL_RE = re.compile(r"^gpt-6-(?:luna|sol)\b")
+_REASONING_TOKEN_ALLOWANCE = 4000
+
+
+def _openai_payload(
+    model: str,
+    messages: list[LLMMessage],
+    *,
+    temperature: float,
+    max_tokens: int,
+    stream: bool,
+) -> dict[str, Any]:
+    """Build a Chat Completions body with the parameters that the model accepts."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": m.role, "content": m.content} for m in messages],
+        "stream": stream,
+    }
+    if not _REASONING_MODEL_RE.match(model):
+        payload.update(temperature=temperature, max_tokens=max_tokens)
+    elif _REASONING_OPTIONAL_RE.match(model):
+        payload.update(
+            reasoning_effort="none",
+            temperature=temperature,
+            max_completion_tokens=max_tokens,
+        )
+    else:
+        # Hidden reasoning counts towards the limit, so leave room for the visible answer
+        payload["max_completion_tokens"] = max_tokens + _REASONING_TOKEN_ALLOWANCE
+    return payload
+
+
 class OpenAILLMProvider(LLMProvider):
     """OpenAI Chat Completions provider supporting sync and SSE streaming."""
 
@@ -106,13 +138,13 @@ class OpenAILLMProvider(LLMProvider):
     ) -> LLMResponse:
         headers = self._headers()
         url = f"{self._base_url}/chat/completions"
-        payload = {
-            "model": self.model_name,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-        }
+        payload = _openai_payload(
+            self.model_name,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=False,
+        )
 
         data = await post_json_with_retry(
             url=url,
@@ -152,42 +184,28 @@ class OpenAILLMProvider(LLMProvider):
     ) -> AsyncIterator[str]:
         headers = self._headers()
         url = f"{self._base_url}/chat/completions"
-        payload = {
-            "model": self.model_name,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": True,
-        }
+        payload = _openai_payload(
+            self.model_name,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
 
-        try:
-            async with (
-                httpx.AsyncClient(
-                    timeout=httpx.Timeout(self._timeout, read=120.0)
-                ) as client,
-                client.stream("POST", url, headers=headers, json=payload) as response,
-            ):
-                raise_for_provider_status(response.status_code, "OpenAI")
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        continue
-                    chunk = json.loads(data_str)
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta", {}).get("content")
-                    if isinstance(delta, str) and delta:
-                        yield delta
-        except httpx.TimeoutException as exc:
-            raise ExternalServiceError(
-                "OpenAI streaming request timed out",
-                status_code=504,
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ExternalServiceError(f"OpenAI streaming error: {type(exc).__name__}") from exc
+        async for chunk in stream_sse_json(
+            url=url,
+            headers=headers,
+            payload=payload,
+            timeout_seconds=self._timeout,
+            max_retries=self._max_retries,
+            provider_label="OpenAI",
+        ):
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta", {}).get("content")
+            if isinstance(delta, str) and delta:
+                yield delta
 
 
 class GeminiLLMProvider(LLMProvider):
@@ -291,31 +309,17 @@ class GeminiLLMProvider(LLMProvider):
         url = f"{self._base_url}/models/{self.model_name}:streamGenerateContent?alt=sse"
         payload = self._build_payload(messages, temperature=temperature, max_tokens=max_tokens)
 
-        try:
-            async with (
-                httpx.AsyncClient(
-                    timeout=httpx.Timeout(self._timeout, read=120.0)
-                ) as client,
-                client.stream("POST", url, headers=headers, json=payload) as response,
-            ):
-                raise_for_provider_status(response.status_code, "Gemini")
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str:
-                        continue
-                    chunk = json.loads(data_str)
-                    text = _extract_gemini_text(chunk)
-                    if text:
-                        yield text
-        except httpx.TimeoutException as exc:
-            raise ExternalServiceError(
-                "Gemini streaming request timed out",
-                status_code=504,
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ExternalServiceError(f"Gemini streaming error: {type(exc).__name__}") from exc
+        async for chunk in stream_sse_json(
+            url=url,
+            headers=headers,
+            payload=payload,
+            timeout_seconds=self._timeout,
+            max_retries=self._max_retries,
+            provider_label="Gemini",
+        ):
+            text = _extract_gemini_text(chunk)
+            if text:
+                yield text
 
 
 def _extract_gemini_text(data: dict[str, Any]) -> str:

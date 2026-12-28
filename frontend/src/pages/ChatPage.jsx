@@ -1,711 +1,588 @@
-import Editor from "@monaco-editor/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  AlertCircle,
-  AlertTriangle,
-  Bot,
-  Code2,
-  FileCode2,
-  FolderGit2,
-  Layers,
-  MessageSquarePlus,
-  Send,
-  Square,
-  Trash2,
-  User,
-} from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { AlertTriangle, MessageSquarePlus, Send, Square, Trash2 } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 
-import { Badge } from "@/components/ui/badge";
+import { RepoPicker } from "@/components/repo/RepoPicker";
+import { SourceViewer } from "@/components/repo/SourceViewer";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorNotice, NoRepositories, NotIndexedNotice } from "@/components/ui/notice";
+import { useActiveRepo } from "@/hooks/useActiveRepo";
+import { CitationList, StructuredSectionContent } from "@/lib/citations";
 import {
   formatLanguageLabel,
   formatSymbolLabel,
-  formatTextWithCitations,
   getRepoUsedLanguages,
   getRepoUsedSymbolTypes,
-  mapMonacoLanguage,
-} from "@/lib/citations";
+  symbolPath,
+} from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { deleteConversation, getConversation, listConversations, streamChat } from "@/services/chat";
-import { getIndexedFileContent, listIndexedFiles, listRepositories } from "@/services/repositories";
-import { useThemeStore } from "@/store/useThemeStore";
+import { listIndexedFiles } from "@/services/repositories";
+
+const STAGE_LABELS = {
+  retrieving: "Searching the code...",
+  generating: "Writing the answer...",
+  validating: "Checking citations...",
+};
+
+const RELATION_LABELS = {
+  parent_class: "parent class",
+  related_test: "related test",
+  caller_or_reference: "uses this code",
+};
 
 export function ChatPage() {
-  const { repoId: routeRepoId } = useParams();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  const theme = useThemeStore((state) => state.theme);
-  const editorRef = useRef(null);
-  const abortRef = useRef(null);
-  const bottomRef = useRef(null);
+  const { repos, activeRepo, activeRepoId, isLoading, error } = useActiveRepo();
 
-  const [activeConversationId, setActiveConversationId] = useState(null);
+  if (isLoading) {
+    return <p className="p-6 text-sm text-muted-foreground">Loading repositories...</p>;
+  }
+  if (error) return <ErrorNotice className="m-6">{error.message}</ErrorNotice>;
+  if (repos.length === 0) {
+    return (
+      <NoRepositories>
+        Connect and index a public GitHub repository, then ask questions about its code here.
+      </NoRepositories>
+    );
+  }
+  return (
+    <RepoChat
+      // Messages, filters and a running answer belong to one repository
+      key={activeRepoId}
+      repo={activeRepo}
+      repoId={activeRepoId}
+      picker={
+        <RepoPicker
+          label="Chat repository"
+          repos={repos}
+          activeRepo={activeRepo}
+          activeRepoId={activeRepoId}
+          onChange={(id) => navigate(`/chat/${id}`)}
+        />
+      }
+    />
+  );
+}
+
+const Message = memo(function Message({ message, onSelectCitation }) {
+  if (message.role === "user") {
+    return (
+      <div className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap break-words rounded-lg bg-secondary px-3.5 py-2 text-[15px] leading-relaxed">
+        {message.content}
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      <StructuredSectionContent
+        content={message.content}
+        citations={message.citations}
+        onSelectCitation={onSelectCitation}
+      />
+      {message.stopped && (
+        <p className="text-[13px] text-muted-foreground">Stopped. This answer is not saved.</p>
+      )}
+      {message.insufficient_evidence && (
+        <p className="flex items-start gap-1.5 text-[13px] text-warning">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+          The code that was found may not fully answer this question.
+        </p>
+      )}
+      <CitationList citations={message.citations} onSelectCitation={onSelectCitation} />
+    </div>
+  );
+});
+
+function localMessage(role, content, extra = {}) {
+  return {
+    message_id: `local-${role}-${Date.now()}`,
+    role,
+    content,
+    citations: [],
+    retrieved_chunks: [],
+    insufficient_evidence: false,
+    ...extra,
+  };
+}
+
+function RepoChat({ repo, repoId, picker }) {
+  const queryClient = useQueryClient();
+  const commitSha = repo?.current_commit_sha;
+  const abortRef = useRef(null);
+  const openRequestRef = useRef(null);
+  const scrollRef = useRef(null);
+  const followRef = useRef(true);
+
+  const [conversationId, setConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [contextChunks, setContextChunks] = useState([]);
   const [question, setQuestion] = useState("");
-  const [filters, setFilters] = useState({
-    language: "",
-    symbol_type: "",
-    include_tests: true,
-  });
-
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [streamStage, setStreamStage] = useState(null);
+  const [filters, setFilters] = useState({ language: "", symbol_type: "", include_tests: true });
+  const [stage, setStage] = useState(null);
   const [streamingContent, setStreamingContent] = useState("");
   const [chatError, setChatError] = useState(null);
-
   const [rightTab, setRightTab] = useState("evidence");
   const [selectedSource, setSelectedSource] = useState(null);
-
-  const reposQuery = useQuery({
-    queryKey: ["repositories"],
-    queryFn: () => listRepositories(1, 50),
-  });
-
-  const indexedRepos = (reposQuery.data?.items ?? []).filter((r) => Boolean(r.current_commit_sha));
-  const activeRepoId =
-    routeRepoId || indexedRepos[0]?.repo_id || reposQuery.data?.items[0]?.repo_id || "";
-  const activeRepo = reposQuery.data?.items.find((item) => item.repo_id === activeRepoId);
+  const isStreaming = stage !== null;
 
   const filesQuery = useQuery({
-    queryKey: ["repo-files-all", activeRepoId],
-    queryFn: () => listIndexedFiles(activeRepoId),
-    enabled: Boolean(activeRepoId && activeRepo?.current_commit_sha),
+    queryKey: ["repo-files-all", repoId, commitSha],
+    queryFn: () => listIndexedFiles(repoId),
+    enabled: Boolean(commitSha),
   });
-
-  const usedLanguages = getRepoUsedLanguages(activeRepo, filesQuery.data);
-  const usedSymbolTypes = getRepoUsedSymbolTypes(filesQuery.data, filters.language);
-
-  useEffect(() => {
-    setFilters((prev) => {
-      const nextLang =
-        prev.language && !usedLanguages.includes(prev.language) ? "" : prev.language;
-      const nextSym =
-        prev.symbol_type && !usedSymbolTypes.includes(prev.symbol_type) ? "" : prev.symbol_type;
-      if (nextLang === prev.language && nextSym === prev.symbol_type) return prev;
-      return { ...prev, language: nextLang, symbol_type: nextSym };
-    });
-  }, [activeRepoId, usedLanguages, usedSymbolTypes]);
+  const usedLanguages = useMemo(
+    () => getRepoUsedLanguages(repo, filesQuery.data),
+    [repo, filesQuery.data],
+  );
+  const usedSymbolTypes = useMemo(
+    () => getRepoUsedSymbolTypes(filesQuery.data, filters.language),
+    [filesQuery.data, filters.language],
+  );
 
   const conversationsQuery = useQuery({
-    queryKey: ["conversations", activeRepoId],
-    queryFn: () => listConversations(activeRepoId),
-    enabled: Boolean(activeRepoId),
+    queryKey: ["conversations", repoId],
+    queryFn: () => listConversations(repoId),
+    enabled: Boolean(repoId),
   });
 
-  const conversationDetailQuery = useQuery({
-    queryKey: ["conversation-detail", activeConversationId],
-    queryFn: () => getConversation(activeConversationId),
-    enabled: Boolean(activeConversationId) && !isStreaming,
-  });
+  useEffect(() => () => abortRef.current?.abort(), []);
 
+  // Follow new text, unless the reader has scrolled up
   useEffect(() => {
-    if (conversationDetailQuery.data && !isStreaming) {
-      setMessages(conversationDetailQuery.data.messages);
-      const lastAssistant = [...conversationDetailQuery.data.messages]
-        .reverse()
-        .find((m) => m.role === "assistant" && m.retrieved_chunks.length > 0);
-      if (lastAssistant) {
-        setContextChunks(lastAssistant.retrieved_chunks);
-      }
-    }
-  }, [conversationDetailQuery.data, isStreaming]);
-
-  const sourceFileQuery = useQuery({
-    queryKey: ["chat-source-file", activeRepoId, selectedSource?.filePath],
-    queryFn: () => getIndexedFileContent(activeRepoId, selectedSource.filePath),
-    enabled: Boolean(activeRepoId && selectedSource?.filePath),
-  });
-
-  useEffect(() => {
-    if (selectedSource && sourceFileQuery.data && editorRef.current) {
-      editorRef.current.revealLineInCenter(selectedSource.startLine);
-      editorRef.current.setSelection({
-        startLineNumber: selectedSource.startLine,
-        startColumn: 1,
-        endLineNumber: selectedSource.endLine,
-        endColumn: 1,
-      });
-    }
-  }, [selectedSource, sourceFileQuery.data]);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const el = scrollRef.current;
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
   }, [messages, streamingContent]);
+
+  function resetConversation() {
+    abortRef.current?.abort();
+    openRequestRef.current = null;
+    followRef.current = true;
+    setConversationId(null);
+    setMessages([]);
+    setContextChunks([]);
+    setChatError(null);
+  }
+
+  async function openConversation(id) {
+    resetConversation();
+    openRequestRef.current = id;
+    setConversationId(id);
+    try {
+      const detail = await getConversation(id);
+      if (openRequestRef.current !== id) return;
+      setMessages(detail.messages);
+      setContextChunks(
+        detail.messages.findLast((m) => m.retrieved_chunks.length > 0)?.retrieved_chunks ?? [],
+      );
+    } catch (err) {
+      if (openRequestRef.current === id) setChatError(err.message);
+    }
+  }
 
   const deleteMutation = useMutation({
     mutationFn: deleteConversation,
     onSuccess: (_data, deletedId) => {
-      if (activeConversationId === deletedId) {
-        startNewConversation();
-      }
-      void queryClient.invalidateQueries({ queryKey: ["conversations", activeRepoId] });
+      if (conversationId === deletedId) resetConversation();
+      void queryClient.invalidateQueries({ queryKey: ["conversations", repoId] });
     },
+    onError: (err) => setChatError(err.message),
   });
 
-  function startNewConversation() {
-    abortRef.current?.abort();
-    setActiveConversationId(null);
-    setMessages([]);
-    setContextChunks([]);
-    setStreamingContent("");
-    setStreamStage(null);
-    setChatError(null);
-  }
-
-  function handleOpenCitation(target) {
+  const openCitation = useCallback((target) => {
     setSelectedSource(target);
     setRightTab("source");
+  }, []);
+
+  function selectLanguage(language) {
+    const available = getRepoUsedSymbolTypes(filesQuery.data, language);
+    setFilters((prev) => ({
+      ...prev,
+      language,
+      symbol_type: available.includes(prev.symbol_type) ? prev.symbol_type : "",
+    }));
   }
 
   async function submitQuestion() {
     const trimmed = question.trim();
-    if (!trimmed || !activeRepoId || isStreaming) return;
+    if (!trimmed || !commitSha || isStreaming) return;
 
+    const userMessage = localMessage("user", trimmed);
+    followRef.current = true;
     setChatError(null);
-    setIsStreaming(true);
-    setStreamStage("retrieving");
+    setStage("retrieving");
     setStreamingContent("");
-
-    const optimisticUserMsg = {
-      message_id: `local-${Date.now()}`,
-      role: "user",
-      content: trimmed,
-      citations: [],
-      retrieved_chunks: [],
-      insufficient_evidence: false,
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, optimisticUserMsg]);
+    setMessages((prev) => [...prev, userMessage]);
     setQuestion("");
 
     const controller = new AbortController();
     abortRef.current = controller;
+    const isCurrent = () => abortRef.current === controller && !controller.signal.aborted;
 
-    let convId = activeConversationId;
-    let latestChunks = [];
-    let accumulatedAnswer = "";
-    let latestCitations = [];
+    let answer = "";
+    let chunks = [];
+    let citations = [];
     let insufficient = false;
+    let finished = false;
+    let failure = null;
 
     try {
       await streamChat(
         {
-          repo_id: activeRepoId,
+          repo_id: repoId,
           message: trimmed,
-          conversation_id: activeConversationId,
+          conversation_id: conversationId,
           filters: {
             language: filters.language || null,
             symbol_type: filters.symbol_type || null,
-            include_tests: filters.include_tests ?? true,
+            include_tests: filters.include_tests,
           },
-          stream: true,
         },
         {
-          onStatus: (stage) => setStreamStage(stage),
+          onStatus: (next) => isCurrent() && setStage(next),
           onRetrieval: (payload) => {
-            convId = payload.conversation_id;
-            setActiveConversationId(payload.conversation_id);
-            latestChunks = payload.chunks;
-            setContextChunks(payload.chunks);
+            chunks = payload.chunks;
+            if (isCurrent()) setContextChunks(chunks);
           },
           onToken: (delta) => {
-            accumulatedAnswer += delta;
-            setStreamingContent(accumulatedAnswer);
+            answer += delta;
+            if (isCurrent()) setStreamingContent(answer);
           },
           onCitations: (payload) => {
-            latestCitations = payload.citations;
+            citations = payload.citations;
             insufficient = payload.insufficient_evidence;
-            accumulatedAnswer = payload.answer;
+            answer = payload.answer;
           },
           onDone: (payload) => {
-            const assistantMsg = {
-              message_id: payload.message_id,
-              role: "assistant",
-              content: accumulatedAnswer,
-              citations: latestCitations,
-              retrieved_chunks: latestChunks,
-              insufficient_evidence: insufficient,
-              created_at: new Date().toISOString(),
-            };
-            setMessages((prev) => [...prev, assistantMsg]);
-            setStreamingContent("");
-            setStreamStage(null);
-            if (convId) {
-              setActiveConversationId(convId);
-            }
-            void queryClient.invalidateQueries({ queryKey: ["conversations", activeRepoId] });
+            finished = true;
+            void queryClient.invalidateQueries({ queryKey: ["conversations", repoId] });
+            if (!isCurrent()) return;
+            setConversationId(payload.conversation_id);
+            setMessages((prev) => [
+              ...prev,
+              localMessage("assistant", answer, {
+                message_id: payload.message_id,
+                citations,
+                retrieved_chunks: chunks,
+                insufficient_evidence: insufficient,
+              }),
+            ]);
           },
           onError: (msg) => {
-            setChatError(msg);
+            failure = msg;
           },
         },
         controller.signal,
       );
+      if (!finished && !failure) failure = "The connection closed before the answer was complete.";
     } catch (err) {
-      if (err?.name !== "AbortError") {
-        setChatError(err instanceof Error ? err.message : "Failed to stream response");
-      }
-    } finally {
-      setIsStreaming(false);
-      setStreamStage(null);
-      abortRef.current = null;
+      failure = err instanceof Error ? err.message : "The answer could not be loaded.";
     }
+
+    // Another conversation is open by now, and it owns the state
+    if (abortRef.current !== controller) return;
+    abortRef.current = null;
+    setStage(null);
+    setStreamingContent("");
+
+    const stoppedByReader = controller.signal.reason === "stopped";
+    if (controller.signal.aborted && !stoppedByReader) return;
+    if (finished) return;
+    if (stoppedByReader && answer) {
+      setMessages((prev) => [...prev, localMessage("assistant", answer, { stopped: true })]);
+      return;
+    }
+    // Nothing was answered: hand the question back so it can be sent again
+    setMessages((prev) => prev.filter((m) => m !== userMessage));
+    setQuestion((current) => current || trimmed);
+    if (!stoppedByReader) setChatError(failure);
   }
 
-  function handleFormSubmit(event) {
-    event.preventDefault();
-    void submitQuestion();
-  }
-
-  function handleTextareaKeyDown(event) {
-    if (event.key === "Enter" && !event.shiftKey) {
+  function handleKeyDown(event) {
+    // `isComposing`: Enter confirms a word when typing with an input method editor
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       void submitQuestion();
     }
   }
 
-  if (reposQuery.isLoading) {
-    return <p className="text-sm text-muted-foreground">Loading repositories...</p>;
-  }
-
-  if (!reposQuery.data?.items.length) {
-    return (
-      <Card className="mx-auto max-w-2xl">
-        <CardHeader>
-          <CardTitle>No Repositories Connected</CardTitle>
-          <CardDescription>
-            Connect and index a public GitHub repository before starting AI Codebase Chat.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Button asChild size="sm">
-            <Link to="/repositories">Go to Repositories</Link>
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
+  const symbolOptions = filesQuery.data ? usedSymbolTypes : ["function", "method", "class"];
 
   return (
-    <div className="flex h-[calc(100vh-7rem)] flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <FolderGit2 className="h-5 w-5 text-primary" />
-          <select
-            aria-label="Chat repository"
-            value={activeRepoId}
-            onChange={(e) => {
-              startNewConversation();
-              navigate(`/chat/${e.target.value}`);
-            }}
-            className="rounded-md border border-input bg-card px-3 py-1.5 text-sm font-medium"
-          >
-            {reposQuery.data.items.map((repo) => (
-              <option key={repo.repo_id} value={repo.repo_id}>
-                {repo.full_name} ({repo.selected_branch})
-              </option>
-            ))}
-          </select>
-
-          {activeRepo?.current_commit_sha ? (
-            <Badge variant="secondary" className="font-mono text-xs">
-              @{activeRepo.current_commit_sha.slice(0, 7)}
-            </Badge>
-          ) : (
-            <Badge variant="warning">Not indexed</Badge>
-          )}
-        </div>
-
-        <Button size="sm" variant="outline" onClick={startNewConversation}>
+    <div className="flex flex-col lg:h-full">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
+        {picker}
+        <Button size="sm" variant="outline" onClick={resetConversation}>
           <MessageSquarePlus className="h-4 w-4" />
           New Chat
         </Button>
       </div>
 
-      {!activeRepo?.current_commit_sha && (
-        <Card className="border-amber-500/40 bg-amber-500/10">
-          <CardContent className="flex items-center justify-between p-3 text-xs text-amber-300">
-            <span>This repository has not been indexed yet. Run indexing to enable RAG chat.</span>
-            <Button asChild size="sm" variant="outline">
-              <Link to="/repositories">Index Now</Link>
-            </Button>
-          </CardContent>
-        </Card>
+      {!commitSha && (
+        <div className="px-4 pt-3">
+          <NotIndexedNotice>Index this repository first, then ask about its code.</NotIndexedNotice>
+        </div>
       )}
 
-      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-12">
-        {/* Left Sidebar: Filters & Conversation History */}
-        <Card className="flex min-h-0 flex-col lg:col-span-3">
-          <CardHeader className="border-b px-4 py-3">
-            <CardTitle className="text-sm">Filters & History</CardTitle>
-          </CardHeader>
-          <CardContent className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3">
-            <div className="space-y-2 rounded-md border bg-background/50 p-2.5 text-xs">
-              <div className="space-y-1">
-                <label htmlFor="filter-language" className="text-muted-foreground">
-                  Language
-                </label>
-                <select
-                  id="filter-language"
-                  value={filters.language ?? ""}
-                  onChange={(e) => setFilters((f) => ({ ...f, language: e.target.value }))}
-                  className="w-full rounded border border-input bg-card px-2 py-1 text-xs"
+      <div className="grid min-h-0 flex-1 lg:grid-cols-[220px_minmax(0,1.25fr)_minmax(0,1fr)]">
+        <section
+          aria-label="Filters and history"
+          className="order-3 space-y-5 overflow-y-auto border-t p-3 lg:order-1 lg:border-r lg:border-t-0"
+        >
+          <div>
+            <h2 className="mb-1.5 text-sm font-semibold">Conversations</h2>
+            {conversationsQuery.isLoading ? (
+              <p className="text-[13px] text-muted-foreground">Loading history...</p>
+            ) : conversationsQuery.isError ? (
+              <p className="text-[13px] text-destructive">{conversationsQuery.error.message}</p>
+            ) : conversationsQuery.data?.length > 0 ? (
+              conversationsQuery.data.map((conv) => (
+                <div
+                  key={conv.conversation_id}
+                  className={cn(
+                    "-mx-1 flex items-center rounded",
+                    conversationId === conv.conversation_id
+                      ? "bg-primary/10 text-primary"
+                      : "hover:bg-accent",
+                  )}
                 >
-                  <option value="">All languages</option>
-                  {usedLanguages.map((lang) => (
-                    <option key={lang} value={lang}>
-                      {formatLanguageLabel(lang)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="filter-symbol" className="text-muted-foreground">
-                  Symbol type
-                </label>
-                <select
-                  id="filter-symbol"
-                  value={filters.symbol_type ?? ""}
-                  onChange={(e) => setFilters((f) => ({ ...f, symbol_type: e.target.value }))}
-                  className="w-full rounded border border-input bg-card px-2 py-1 text-xs"
-                >
-                  <option value="">All symbols</option>
-                  {(usedSymbolTypes.length > 0 || filesQuery.data || filters.language
-                    ? usedSymbolTypes
-                    : ["function", "method", "class"]
-                  ).map((symType) => (
-                    <option key={symType} value={symType}>
-                      {formatSymbolLabel(symType)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <label className="flex items-center gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  checked={filters.include_tests ?? true}
-                  onChange={(e) => setFilters((f) => ({ ...f, include_tests: e.target.checked }))}
-                />
-                <span>Include test files</span>
-              </label>
-            </div>
-
-            <div className="flex-1 space-y-1.5">
-              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Conversations
-              </p>
-              {conversationsQuery.isLoading ? (
-                <p className="text-xs text-muted-foreground">Loading history...</p>
-              ) : conversationsQuery.data && conversationsQuery.data.length > 0 ? (
-                conversationsQuery.data.map((conv) => (
-                  <div
-                    key={conv.conversation_id}
-                    className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-xs transition-colors ${
-                      activeConversationId === conv.conversation_id
-                        ? "border-primary/50 bg-primary/10 text-primary"
-                        : "bg-background/40 hover:bg-accent"
-                    }`}
+                  <button
+                    type="button"
+                    title={conv.title}
+                    onClick={() => void openConversation(conv.conversation_id)}
+                    className="min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm"
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChatError(null);
-                        setActiveConversationId(conv.conversation_id);
-                      }}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <p className="truncate font-medium">{conv.title}</p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {conv.message_count} messages
-                      </p>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Delete conversation ${conv.title}`}
-                      onClick={() => deleteMutation.mutate(conv.conversation_id)}
-                      className="ml-2 text-muted-foreground hover:text-destructive"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))
-              ) : (
-                <p className="text-xs text-muted-foreground">No conversations yet.</p>
-              )}
-            </div>
-          </CardContent>
-        </Card>
+                    {conv.title}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete conversation ${conv.title}`}
+                    title="Delete conversation"
+                    disabled={deleteMutation.isPending}
+                    onClick={() => deleteMutation.mutate(conv.conversation_id)}
+                    className="shrink-0 rounded p-2 text-muted-foreground hover:text-destructive"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))
+            ) : (
+              <p className="text-[13px] text-muted-foreground">No conversations yet.</p>
+            )}
+          </div>
 
-        {/* Center Panel: Streaming Codebase Chat */}
-        <Card className="flex min-h-0 flex-col lg:col-span-5">
-          <CardHeader className="border-b px-4 py-3">
-            <div className="flex items-center justify-between">
-              <CardTitle className="text-sm">AI Codebase Chat</CardTitle>
-              {streamStage && (
-                <Badge variant="default" className="capitalize">
-                  {streamStage}...
-                </Badge>
-              )}
+          <fieldset className="space-y-2.5">
+            <legend className="mb-1.5 text-sm font-semibold">Search in</legend>
+            <div className="space-y-1">
+              <label htmlFor="filter-language" className="text-[13px] text-muted-foreground">
+                Language
+              </label>
+              <select
+                id="filter-language"
+                value={filters.language}
+                onChange={(e) => selectLanguage(e.target.value)}
+                className="select-control w-full"
+              >
+                <option value="">All languages</option>
+                {usedLanguages.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {formatLanguageLabel(lang)}
+                  </option>
+                ))}
+              </select>
             </div>
-          </CardHeader>
+            <div className="space-y-1">
+              <label htmlFor="filter-symbol" className="text-[13px] text-muted-foreground">
+                Symbol type
+              </label>
+              <select
+                id="filter-symbol"
+                value={filters.symbol_type}
+                onChange={(e) => setFilters((f) => ({ ...f, symbol_type: e.target.value }))}
+                className="select-control w-full"
+              >
+                <option value="">All symbols</option>
+                {symbolOptions.map((symType) => (
+                  <option key={symType} value={symType}>
+                    {formatSymbolLabel(symType)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-primary"
+                checked={filters.include_tests}
+                onChange={(e) => setFilters((f) => ({ ...f, include_tests: e.target.checked }))}
+              />
+              Include test files
+            </label>
+          </fieldset>
+        </section>
 
-          <CardContent className="flex min-h-0 flex-1 flex-col p-0">
-            <div className="flex-1 space-y-4 overflow-y-auto p-4">
-              {messages.length === 0 && !isStreaming && (
-                <div className="flex h-full flex-col items-center justify-center text-center text-sm text-muted-foreground">
-                  <Bot className="mb-2 h-8 w-8 text-primary/70" />
-                  <p className="font-medium text-foreground">
-                    Ask a question about {activeRepo?.full_name}
-                  </p>
-                  <p className="mt-1 max-w-sm text-xs">
-                    Answers are grounded in Tree-sitter code chunks with clickable file and line
-                    citations.
+        <section
+          aria-label="Chat"
+          className="order-1 flex h-[72dvh] min-h-0 min-w-0 flex-col lg:order-2 lg:h-auto"
+        >
+          <div
+            ref={scrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+            }}
+            className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-6"
+          >
+            <div className="mx-auto max-w-[72ch] space-y-6">
+              {messages.length === 0 && !isStreaming && commitSha && (
+                <div className="pt-8">
+                  <h1 className="text-xl font-semibold tracking-tight">
+                    Ask about {repo.full_name}
+                  </h1>
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    Answers come from the indexed code. Select a highlighted citation to read the
+                    lines it refers to.
                   </p>
                 </div>
               )}
 
               {messages.map((msg) => (
-                <div
-                  key={msg.message_id}
-                  className={`flex gap-3 rounded-lg border p-3 text-sm ${
-                    msg.role === "user" ? "bg-secondary/40" : "bg-background/60"
-                  }`}
-                >
-                  <div className="mt-0.5 shrink-0">
-                    {msg.role === "user" ? (
-                      <User className="h-4 w-4 text-muted-foreground" />
-                    ) : (
-                      <Bot className="h-4 w-4 text-primary" />
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="whitespace-pre-wrap leading-relaxed">
-                      {msg.role === "assistant"
-                        ? formatTextWithCitations(msg.content, msg.citations, handleOpenCitation)
-                        : msg.content}
-                    </div>
-
-                    {msg.insufficient_evidence && (
-                      <div className="flex items-center gap-1.5 text-xs text-amber-400">
-                        <AlertTriangle className="h-3.5 w-3.5" />
-                        <span>Insufficient repository evidence for full certainty.</span>
-                      </div>
-                    )}
-
-                    {msg.citations.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 border-t pt-2">
-                        {msg.citations.map((cit, idx) => (
-                          <button
-                            key={`${cit.file_path}-${cit.start_line}-${idx}`}
-                            type="button"
-                            onClick={() =>
-                              handleOpenCitation({
-                                filePath: cit.file_path,
-                                startLine: cit.start_line,
-                                endLine: cit.end_line,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 rounded border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[11px] text-primary hover:bg-primary/20"
-                          >
-                            <FileCode2 className="h-3 w-3" />
-                            <span>
-                              {cit.file_path}:{cit.start_line}
-                              {cit.end_line !== cit.start_line ? `-${cit.end_line}` : ""}
-                            </span>
-                            {cit.symbol_name && (
-                              <span className="text-muted-foreground">({cit.symbol_name})</span>
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <Message key={msg.message_id} message={msg} onSelectCitation={openCitation} />
               ))}
 
               {isStreaming && (
-                <div className="flex gap-3 rounded-lg border border-primary/30 bg-background/60 p-3 text-sm">
-                  <Bot className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-                  <div className="min-w-0 flex-1 whitespace-pre-wrap leading-relaxed">
-                    {streamingContent || "Retrieving relevant code chunks..."}
-                  </div>
+                <div className="space-y-3">
+                  <StructuredSectionContent content={streamingContent} />
+                  <p role="status" className="text-[13px] text-muted-foreground">
+                    {STAGE_LABELS[stage] ?? "Working..."}
+                  </p>
                 </div>
               )}
-
-              <div ref={bottomRef} />
             </div>
+          </div>
 
-            {chatError && (
-              <div
-                role="alert"
-                className="mx-4 mb-2 flex items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-              >
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>{chatError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleFormSubmit} className="border-t p-3">
-              <div className="flex gap-2">
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitQuestion();
+            }}
+            className="px-4 pb-4 md:px-6"
+          >
+            <div className="mx-auto max-w-[72ch] space-y-2">
+              {chatError && <ErrorNotice>{chatError}</ErrorNotice>}
+              <div className="flex items-end gap-2 rounded-lg border border-input bg-card p-2 focus-within:ring-2 focus-within:ring-ring">
                 <textarea
                   aria-label="Ask a question about the repository"
                   rows={2}
-                  placeholder="Where is JWT generated? How does authentication work?"
+                  maxLength={4000}
+                  placeholder="Where is the JWT created?"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
-                  onKeyDown={handleTextareaKeyDown}
-                  disabled={!activeRepo?.current_commit_sha}
-                  className="flex-1 resize-none rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                  onKeyDown={handleKeyDown}
+                  disabled={!commitSha}
+                  className="max-h-48 flex-1 resize-none bg-transparent px-1.5 py-1 text-[15px] leading-normal outline-none ring-0 [field-sizing:content] placeholder:text-muted-foreground focus-visible:ring-0 focus-visible:ring-offset-0 disabled:opacity-50"
                 />
                 {isStreaming ? (
                   <Button
                     type="button"
-                    variant="destructive"
-                    onClick={() => abortRef.current?.abort()}
+                    size="icon"
+                    variant="outline"
+                    onClick={() => abortRef.current?.abort("stopped")}
                     aria-label="Stop streaming"
+                    title="Stop"
                   >
                     <Square className="h-4 w-4" />
                   </Button>
                 ) : (
                   <Button
                     type="submit"
-                    disabled={!question.trim() || !activeRepo?.current_commit_sha}
+                    size="icon"
+                    disabled={!question.trim() || !commitSha}
                     aria-label="Send question"
+                    title="Send"
                   >
                     <Send className="h-4 w-4" />
                   </Button>
                 )}
               </div>
-            </form>
-          </CardContent>
-        </Card>
-
-        {/* Right Panel: Retrieved Evidence & Monaco Citation Viewer */}
-        <Card className="flex min-h-0 flex-col lg:col-span-4">
-          <CardHeader className="border-b px-3 py-2">
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant={rightTab === "evidence" ? "default" : "ghost"}
-                onClick={() => setRightTab("evidence")}
-              >
-                <Layers className="h-3.5 w-3.5" />
-                Evidence ({contextChunks.length})
-              </Button>
-              <Button
-                size="sm"
-                variant={rightTab === "source" ? "default" : "ghost"}
-                onClick={() => setRightTab("source")}
-              >
-                <Code2 className="h-3.5 w-3.5" />
-                Source Viewer
-              </Button>
             </div>
-          </CardHeader>
+          </form>
+        </section>
 
-          <CardContent className="min-h-0 flex-1 overflow-y-auto p-0">
-            {rightTab === "evidence" ? (
-              <div className="space-y-2 p-3">
-                {contextChunks.length > 0 ? (
-                  contextChunks.map((chunk) => (
+        <section
+          aria-label="Evidence and source"
+          className="order-2 flex h-[60dvh] min-h-0 min-w-0 flex-col border-t bg-card lg:order-3 lg:h-auto lg:border-l lg:border-t-0"
+        >
+          <div className="flex gap-1 border-b p-2">
+            <Button
+              size="sm"
+              variant={rightTab === "evidence" ? "secondary" : "ghost"}
+              aria-pressed={rightTab === "evidence"}
+              onClick={() => setRightTab("evidence")}
+            >
+              Evidence ({contextChunks.length})
+            </Button>
+            <Button
+              size="sm"
+              variant={rightTab === "source" ? "secondary" : "ghost"}
+              aria-pressed={rightTab === "source"}
+              onClick={() => setRightTab("source")}
+            >
+              Source Viewer
+            </Button>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {rightTab === "source" ? (
+              <SourceViewer
+                repoId={repoId}
+                commitSha={commitSha}
+                source={selectedSource}
+                emptyMessage="Select a citation or a piece of evidence to open those lines here."
+              />
+            ) : contextChunks.length === 0 ? (
+              <p className="p-4 text-sm text-muted-foreground">
+                The code used to answer your question is listed here.
+              </p>
+            ) : (
+              <ul className="divide-y">
+                {contextChunks.map((chunk) => (
+                  <li key={chunk.chunk_id}>
                     <button
-                      key={chunk.chunk_id}
                       type="button"
                       onClick={() =>
-                        handleOpenCitation({
+                        openCitation({
                           filePath: chunk.file_path,
                           startLine: chunk.start_line,
                           endLine: chunk.end_line,
                         })
                       }
-                      className="w-full rounded-md border bg-background/60 p-2.5 text-left text-xs transition-colors hover:border-primary/50 hover:bg-accent"
+                      className="block w-full px-4 py-3 text-left hover:bg-accent focus-visible:ring-inset"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-mono font-medium">
-                          {chunk.parent_symbol
-                            ? `${chunk.parent_symbol}.${chunk.symbol_name}`
-                            : chunk.symbol_name}
+                      <span className="flex items-baseline justify-between gap-3">
+                        <span className="min-w-0 break-all font-mono text-[13px] font-medium">
+                          {symbolPath(chunk)}
                         </span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <Badge variant="secondary" className="text-[10px]">
-                            {chunk.source}
-                          </Badge>
-                          {chunk.relation && (
-                            <Badge variant="outline" className="text-[10px]">
-                              {chunk.relation}
-                            </Badge>
-                          )}
-                        </div>
-                      </div>
-                      <p className="mt-1 truncate font-mono text-[11px] text-primary">
+                        {chunk.relation && (
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {RELATION_LABELS[chunk.relation] ?? chunk.relation}
+                          </span>
+                        )}
+                      </span>
+                      <span className="block break-all font-mono text-xs text-muted-foreground">
                         {chunk.file_path}:{chunk.start_line}-{chunk.end_line}
-                      </p>
-                      <pre className="mt-1.5 max-h-24 overflow-hidden rounded bg-secondary/40 p-1.5 font-mono text-[11px] text-muted-foreground">
+                      </span>
+                      <span className="mt-1.5 line-clamp-4 whitespace-pre font-mono text-xs leading-normal">
                         {chunk.content}
-                      </pre>
+                      </span>
                     </button>
-                  ))
-                ) : (
-                  <p className="p-2 text-xs text-muted-foreground">
-                    Retrieved chunks, callers, and related tests appear here when you ask a
-                    question.
-                  </p>
-                )}
-              </div>
-            ) : selectedSource ? (
-              <div className="flex h-full flex-col">
-                <div className="flex items-center justify-between border-b px-3 py-2 font-mono text-xs">
-                  <span className="truncate">{selectedSource.filePath}</span>
-                  <Badge variant="default" className="text-[11px]">
-                    L{selectedSource.startLine}-L{selectedSource.endLine}
-                  </Badge>
-                </div>
-                <div className="min-h-0 flex-1">
-                  {sourceFileQuery.data ? (
-                    <Editor
-                      height="100%"
-                      language={mapMonacoLanguage(sourceFileQuery.data.language)}
-                      theme={theme === "dark" ? "vs-dark" : "light"}
-                      value={sourceFileQuery.data.content}
-                      onMount={(editor) => {
-                        editorRef.current = editor;
-                        editor.revealLineInCenter(selectedSource.startLine);
-                        editor.setSelection({
-                          startLineNumber: selectedSource.startLine,
-                          startColumn: 1,
-                          endLineNumber: selectedSource.endLine,
-                          endColumn: 1,
-                        });
-                      }}
-                      options={{
-                        readOnly: true,
-                        minimap: { enabled: false },
-                        fontSize: 12,
-                        scrollBeyondLastLine: false,
-                      }}
-                    />
-                  ) : (
-                    <p className="p-4 text-xs text-muted-foreground">
-                      {sourceFileQuery.isLoading
-                        ? "Loading source file..."
-                        : "Unable to load cited file."}
-                    </p>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <p className="p-4 text-xs text-muted-foreground">
-                Click any citation pill or evidence chunk to open that exact file and line range in
-                Monaco Editor.
-              </p>
+                  </li>
+                ))}
+              </ul>
             )}
-          </CardContent>
-        </Card>
+          </div>
+        </section>
       </div>
     </div>
   );
