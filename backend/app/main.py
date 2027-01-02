@@ -31,12 +31,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         settings.app_version,
         settings.environment,
     )
-    if (
-        settings.environment == "production"
-        and settings.jwt_secret_key.startswith("change-me")
+    if settings.environment == "production" and (
+        settings.jwt_secret_key.startswith("change-me")
+        or len(settings.jwt_secret_key) < 32
     ):
         raise ConfigurationError(
-            "JWT_SECRET_KEY must be set to a strong random value in production"
+            "JWT_SECRET_KEY must be a random value of at least 32 characters in production"
         )
     await db_manager.connect(settings)
     await ensure_indexes(db_manager.database)

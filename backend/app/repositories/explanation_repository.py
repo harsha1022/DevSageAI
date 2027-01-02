@@ -32,8 +32,7 @@ class ExplanationRepository:
         model: str,
         provider: str,
     ) -> dict[str, Any]:
-        """Save or replace the explanation document for `(repoId, commitSha)`."""
-        await self._col.delete_many({"repoId": repo_id, "commitSha": commit_sha})
+        """Atomically save or replace the explanation document for `(repoId, commitSha)`."""
         doc: dict[str, Any] = {
             "explanationId": str(uuid4()),
             "repoId": repo_id,
@@ -45,5 +44,9 @@ class ExplanationRepository:
             "provider": provider,
             "createdAt": datetime.now(UTC),
         }
-        await self._col.insert_one(doc)
+        await self._col.replace_one(
+            {"repoId": repo_id, "commitSha": commit_sha},
+            doc,
+            upsert=True,
+        )
         return doc

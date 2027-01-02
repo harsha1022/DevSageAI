@@ -1,9 +1,13 @@
 """RAG prompt and context construction with untrusted-code isolation."""
 
+import html
+import re
 from typing import Any
 
 from app.schemas.chat import RetrievedChunk
 from app.services.llm_provider import LLMMessage
+
+_UNTRUSTED_TAG_RE = re.compile(r"</?\s*untrusted_repository_code\b", re.IGNORECASE)
 
 _SYSTEM_PROMPT = """You are Repo Explainer, a clear and accurate software codebase assistant.
 
@@ -18,6 +22,16 @@ STRICT GROUNDING & SECURITY RULES:
    the narrowest range that proves the claim, with one location per pair of brackets.
 5. If the retrieved snippets do not contain enough evidence to answer confidently, explicitly
    state what is missing and do NOT guess."""
+
+
+def escape_untrusted_text(text: str) -> str:
+    """Prevent embedded code from closing or spoofing `<untrusted_repository_code>` tags."""
+    return _UNTRUSTED_TAG_RE.sub(lambda m: m.group(0).replace("<", "&lt;"), text)
+
+
+def escape_xml_attr(value: str) -> str:
+    """Escape untrusted values placed inside XML attributes."""
+    return html.escape(value, quote=True)
 
 
 def number_lines(content: str, start_line: int) -> str:
@@ -49,16 +63,22 @@ def build_rag_messages(
     context_blocks: list[str] = []
     used_chars = 0
     for chunk in chunks:
-        imports_header = ", ".join(chunk.imports[:8])
-        relation_attr = f' relation="{chunk.relation}"' if chunk.relation else ""
-        parent_attr = f' parent="{chunk.parent_symbol}"' if chunk.parent_symbol else ""
+        imports_header = escape_untrusted_text(", ".join(chunk.imports[:8]))
+        relation_attr = (
+            f' relation="{escape_xml_attr(chunk.relation)}"' if chunk.relation else ""
+        )
+        parent_attr = (
+            f' parent="{escape_xml_attr(chunk.parent_symbol)}"' if chunk.parent_symbol else ""
+        )
+        safe_content = escape_untrusted_text(number_lines(chunk.content, chunk.start_line))
         block = (
-            f'<untrusted_repository_code file="{chunk.file_path}" '
+            f'<untrusted_repository_code file="{escape_xml_attr(chunk.file_path)}" '
             f'lines="{chunk.start_line}-{chunk.end_line}" '
-            f'symbol="{chunk.symbol_name}" type="{chunk.symbol_type}"'
+            f'symbol="{escape_xml_attr(chunk.symbol_name)}" '
+            f'type="{escape_xml_attr(chunk.symbol_type)}"'
             f'{parent_attr}{relation_attr}>\n'
             f"// imports: {imports_header}\n"
-            f"{number_lines(chunk.content, chunk.start_line)}\n"
+            f"{safe_content}\n"
             f"</untrusted_repository_code>"
         )
         if used_chars + len(block) > max_context_chars and context_blocks:

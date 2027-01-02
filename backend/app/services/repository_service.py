@@ -3,7 +3,7 @@
 from typing import Any
 
 from app.core.config import Settings
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError
 from app.github.client import GitHubPublicClient, parse_github_repo_url
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.job_repository import JobRepository
@@ -189,27 +189,30 @@ class RepositoryService:
         owner_id: str,
         branch: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Create an indexing job and mark repository status as indexing."""
+        """Atomically acquire indexing lock, mark status `indexing`, and create a job."""
         doc = await self._require_owned_repo(repo_id=repo_id, owner_id=owner_id)
+        if doc.get("indexingStatus") == "indexing":
+            raise ConflictError("Indexing is already in progress for this repository")
         target_branch = branch.strip() if branch else str(doc["selectedBranch"])
 
         if branch and target_branch != doc["selectedBranch"]:
             owner, repo_name = parse_github_repo_url(str(doc["fullName"]))
             await self._github.get_branch_commit_sha(owner, repo_name, target_branch)
 
-        await self._repo_repo.update_for_owner(
+        locked_repo = await self._repo_repo.acquire_indexing_lock(
             repo_id,
             owner_id,
-            {"selectedBranch": target_branch, "indexingStatus": "indexing"},
+            target_branch,
         )
+        if locked_repo is None:
+            raise ConflictError("Indexing is already in progress for this repository")
         job_doc = await self._job_repo.create_job(
             user_id=owner_id,
             repo_id=repo_id,
             job_type="repo_index",
             message=f"Queued indexing for branch '{target_branch}'",
         )
-        updated_repo = await self._require_owned_repo(repo_id=repo_id, owner_id=owner_id)
-        return updated_repo, job_doc
+        return locked_repo, job_doc
 
     async def get_status(self, *, repo_id: str, owner_id: str) -> RepositoryStatusResponse:
         """Return repository indexing status and most recent job progress."""

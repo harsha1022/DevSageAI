@@ -22,7 +22,8 @@ services:
     env_file:
       - ../.env
     environment:
-      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017}
+      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://mongodb:27017}
+      TRUST_PROXY_HEADERS: "true"
     ports:
       - "8000:8000"
     depends_on:

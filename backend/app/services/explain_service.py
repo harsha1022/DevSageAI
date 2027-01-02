@@ -8,7 +8,8 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, NotFoundError, ValidationError
-from app.prompts.rag_prompts import number_lines
+from app.ingestion.discovery import MANIFEST_FILENAMES
+from app.prompts.rag_prompts import escape_untrusted_text, escape_xml_attr, number_lines
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.explanation_repository import ExplanationRepository
 from app.repositories.repo_repository import RepoRepository
@@ -254,7 +255,18 @@ def _select_section_context(
     non_test_files = [f for f in file_docs if not f.get("isTest", False)]
     source_files = [f for f in non_test_files if f.get("fileKind", "source") == "source"]
     readme_files = [f for f in non_test_files if f.get("fileKind") == "readme"]
-    manifest_files = [f for f in non_test_files if f.get("fileKind") == "manifest"]
+    raw_manifests = [f for f in non_test_files if f.get("fileKind") == "manifest"]
+    # Prioritize real dependency/build manifests over arbitrary JSON data/fixture files
+    manifest_files = sorted(
+        raw_manifests,
+        key=lambda f: (
+            0
+            if str(f["filePath"]).rsplit("/", 1)[-1].lower() in MANIFEST_FILENAMES
+            else 1,
+            str(f["filePath"]).count("/"),
+            str(f["filePath"]),
+        ),
+    )
     non_test_chunks = [c for c in chunk_docs if not c.get("isTest", False)]
 
     file_tree_lines = [
@@ -389,11 +401,13 @@ def _build_section_messages(
     blocks: list[str] = []
     used = 0
     for chunk in chunks:
+        safe_content = escape_untrusted_text(number_lines(chunk.content, chunk.start_line))
         block = (
-            f'<untrusted_repository_code file="{chunk.file_path}" '
+            f'<untrusted_repository_code file="{escape_xml_attr(chunk.file_path)}" '
             f'lines="{chunk.start_line}-{chunk.end_line}" '
-            f'symbol="{chunk.symbol_name}" type="{chunk.symbol_type}">\n'
-            f"{number_lines(chunk.content, chunk.start_line)}\n"
+            f'symbol="{escape_xml_attr(chunk.symbol_name)}" '
+            f'type="{escape_xml_attr(chunk.symbol_type)}">\n'
+            f"{safe_content}\n"
             f"</untrusted_repository_code>"
         )
         if used + len(block) > max_context_chars and blocks:
@@ -521,12 +535,30 @@ class ExplainService:
                 )
 
         # Sections do not depend on each other; the limit keeps free-tier rate limits in reach
-        tasks = [asyncio.create_task(build_section(*spec)) for spec in _SECTION_SPECS]
-        try:
-            section_docs = await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
+        results = await asyncio.gather(
+            *(build_section(*spec) for spec in _SECTION_SPECS),
+            return_exceptions=True,
+        )
+        section_docs: list[dict[str, Any]] = []
+        for spec, result in zip(_SECTION_SPECS, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                # Retry transiently failed sections sequentially without discarding succeeded ones
+                section_docs.append(
+                    await self._generate_section(
+                        key=spec[0],
+                        title=spec[1],
+                        instruction=spec[2],
+                        repo_full_name=repo_full_name,
+                        commit_sha=commit_sha,
+                        file_map=file_map,
+                        file_docs=file_docs,
+                        chunk_docs=chunk_docs,
+                    )
+                )
+            else:
+                section_docs.append(result)
 
         saved = await self._explanation_repo.save_explanation(
             repo_id=repo_id,

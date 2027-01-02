@@ -5,12 +5,30 @@ import re
 from collections.abc import Callable
 from itertools import zip_longest
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from pymongo import ASCENDING
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure
 
 from app.schemas.chat import RetrievalFilters
+
+# Remember Atlas Search availability per database handle so local mongod skips failed stages
+_ATLAS_VECTOR_UNAVAILABLE: WeakKeyDictionary[Any, bool] = WeakKeyDictionary()
+_ATLAS_TEXT_UNAVAILABLE: WeakKeyDictionary[Any, bool] = WeakKeyDictionary()
+
+
+def _is_unsupported_search_stage(exc: OperationFailure) -> bool:
+    """Return True when MongoDB rejects `$vectorSearch`/`$search` as unsupported."""
+    if exc.code in {40324, 31082, 59, 6047401}:
+        return True
+    msg = str(exc).lower()
+    return (
+        "unrecognized pipeline stage" in msg
+        or "atlas" in msg
+        or "$vectorsearch" in msg
+        or "$search" in msg
+    )
 
 _TOKEN_SPLIT_RE = re.compile(r"[A-Za-z0-9_]+")
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -137,8 +155,16 @@ class ChunkRepository:
     """Commit-scoped storage and retrieval for parsed files and AST code chunks."""
 
     def __init__(self, db: AsyncDatabase[dict[str, Any]]) -> None:
+        self._db = db
         self._files = db["file_metadata"]
         self._chunks = db["code_chunks"]
+
+    def _can_use_weakref(self) -> bool:
+        try:
+            _ATLAS_VECTOR_UNAVAILABLE.get(self._db)
+            return True
+        except TypeError:
+            return False
 
     async def replace_commit_index(
         self,
@@ -148,14 +174,33 @@ class ChunkRepository:
         file_docs: list[dict[str, Any]],
         chunk_docs: list[dict[str, Any]],
     ) -> None:
-        """Replace file metadata and code chunks for a specific `(repoId, commitSha)`."""
-        await self._files.delete_many({"repoId": repo_id, "commitSha": commit_sha})
-        await self._chunks.delete_many({"repoId": repo_id, "commitSha": commit_sha})
+        """Replace commit index write-first so a partial failure never wipes existing data."""
+        for file_doc in file_docs:
+            await self._files.replace_one(
+                {
+                    "repoId": repo_id,
+                    "commitSha": commit_sha,
+                    "filePath": file_doc["filePath"],
+                },
+                file_doc,
+                upsert=True,
+            )
 
-        if file_docs:
-            await self._files.insert_many(file_docs)
         if chunk_docs:
             await self._chunks.insert_many(chunk_docs)
+
+        # Remove superseded files/chunks only after every new write has succeeded
+        keep_paths = [str(d["filePath"]) for d in file_docs]
+        file_prune: dict[str, Any] = {"repoId": repo_id, "commitSha": commit_sha}
+        if keep_paths:
+            file_prune["filePath"] = {"$nin": keep_paths}
+        await self._files.delete_many(file_prune)
+
+        keep_chunk_ids = [str(d["chunkId"]) for d in chunk_docs]
+        chunk_prune: dict[str, Any] = {"repoId": repo_id, "commitSha": commit_sha}
+        if keep_chunk_ids:
+            chunk_prune["chunkId"] = {"$nin": keep_chunk_ids}
+        await self._chunks.delete_many(chunk_prune)
 
     async def delete_other_commits(self, *, repo_id: str, commit_sha: str) -> None:
         """Drop index data of superseded commits, which nothing reads once `commit_sha` is live."""
@@ -290,7 +335,10 @@ class ChunkRepository:
             },
         ]
 
-        if hasattr(self._chunks, "aggregate"):
+        use_weakref = self._can_use_weakref()
+        if hasattr(self._chunks, "aggregate") and not (
+            use_weakref and _ATLAS_VECTOR_UNAVAILABLE.get(self._db)
+        ):
             try:
                 cursor = await self._chunks.aggregate(pipeline)
                 atlas_results: list[tuple[dict[str, Any], float]] = []
@@ -300,9 +348,10 @@ class ChunkRepository:
                 # A missing search index yields no rows rather than an error, so fall through
                 if atlas_results:
                     return atlas_results[:limit]
-            except OperationFailure:
+            except OperationFailure as exc:
                 # Local standalone mongod does not support Atlas $vectorSearch
-                pass
+                if use_weakref and _is_unsupported_search_stage(exc):
+                    _ATLAS_VECTOR_UNAVAILABLE[self._db] = True
 
         # Compatibility fallback for local MongoDB / tests with stored embeddings
         fallback_cursor = self._chunks.find(_build_base_query(repo_id, commit_sha, filters))
@@ -335,7 +384,10 @@ class ChunkRepository:
         if not tokens:
             return []
 
-        if hasattr(self._chunks, "aggregate"):
+        use_weakref = self._can_use_weakref()
+        if hasattr(self._chunks, "aggregate") and not (
+            use_weakref and _ATLAS_TEXT_UNAVAILABLE.get(self._db)
+        ):
             filter_clauses: list[dict[str, Any]] = [
                 {"equals": {"path": "repoId", "value": repo_id}},
                 {"equals": {"path": "commitSha", "value": commit_sha}},
@@ -377,8 +429,9 @@ class ChunkRepository:
                         atlas_results.append((doc, float(doc.get("score", 0.0))))
                 if atlas_results:
                     return atlas_results[:limit]
-            except OperationFailure:
-                pass
+            except OperationFailure as exc:
+                if use_weakref and _is_unsupported_search_stage(exc):
+                    _ATLAS_TEXT_UNAVAILABLE[self._db] = True
 
         # Commit-scoped lexical scoring fallback for local MongoDB & tests
         fallback_cursor = self._chunks.find(

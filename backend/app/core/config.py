@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_requests_per_minute: int = 120
     auth_rate_limit_per_minute: int = 20
+    trust_proxy_headers: bool = False
 
     # AI Provider Abstraction
     # OpenAI: gpt-6-luna (gpt-4o-mini shuts down on 2027-01-14) & text-embedding-3-small

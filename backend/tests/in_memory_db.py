@@ -14,6 +14,8 @@ def _value_matches(value: Any, expected: Any) -> bool:
     if isinstance(expected, dict):
         if "$in" in expected:
             return value in expected["$in"]
+        if "$nin" in expected:
+            return value not in expected["$nin"]
         if "$ne" in expected:
             return bool(value != expected["$ne"])
     return bool(value == expected)
@@ -110,11 +112,50 @@ class InMemoryCollection:
     async def count_documents(self, query: dict[str, Any]) -> int:
         return sum(1 for doc in self.docs if _matches(doc, query))
 
-    async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> None:
+    async def update_one(
+        self,
+        query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> None:
         for doc in self.docs:
             if _matches(doc, query):
                 self._apply_update(doc, update)
                 return
+        if upsert:
+            new_doc = {k: deepcopy(v) for k, v in query.items() if not isinstance(v, dict)}
+            self._apply_update(new_doc, update)
+            self._check_unique(new_doc)
+            self.docs.append(new_doc)
+
+    async def replace_one(
+        self,
+        query: dict[str, Any],
+        replacement: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> None:
+        for idx, doc in enumerate(self.docs):
+            if _matches(doc, query):
+                self.docs[idx] = deepcopy(replacement)
+                return
+        if upsert:
+            await self.insert_one(replacement)
+
+    async def find_one_and_update(
+        self,
+        query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        return_document: Any = None,
+    ) -> dict[str, Any] | None:
+        del return_document
+        for doc in self.docs:
+            if _matches(doc, query):
+                self._apply_update(doc, update)
+                return deepcopy(doc)
+        return None
 
     async def update_many(self, query: dict[str, Any], update: dict[str, Any]) -> None:
         for doc in self.docs:
@@ -130,6 +171,12 @@ class InMemoryCollection:
 
     async def delete_many(self, query: dict[str, Any]) -> None:
         self.docs = [doc for doc in self.docs if not _matches(doc, query)]
+
+    async def delete_one(self, query: dict[str, Any]) -> None:
+        for idx, doc in enumerate(self.docs):
+            if _matches(doc, query):
+                self.docs.pop(idx)
+                return
 
 
 class InMemoryDatabase:

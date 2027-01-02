@@ -34,6 +34,8 @@ from app.services.llm_provider import LLMProvider
 logger = get_logger(__name__)
 
 _SHORT_FOLLOW_UP_TOKENS = 3
+# Keep persisted conversation docs comfortably below MongoDB's 16 MB document limit
+_MAX_PERSISTED_CHUNK_CHARS = 2000
 
 _NO_EVIDENCE_ANSWER = (
     "I could not find relevant indexed code in this repository commit for your question. "
@@ -438,12 +440,16 @@ class ChatService:
             "insufficientEvidence": False,
             "createdAt": now,
         }
+        persisted_chunks = [
+            rc.model_copy(update={"content": rc.content[:_MAX_PERSISTED_CHUNK_CHARS]}).model_dump()
+            for rc in chunks
+        ]
         assistant_msg = {
             "messageId": assistant_msg_id,
             "role": "assistant",
             "content": validated.answer,
             "citations": [c.model_dump() for c in validated.citations],
-            "retrievedChunks": [rc.model_dump() for rc in chunks],
+            "retrievedChunks": persisted_chunks,
             "insufficientEvidence": validated.insufficient_evidence,
             "createdAt": now,
         }

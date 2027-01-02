@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from pymongo import DESCENDING
+from pymongo import DESCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
@@ -101,6 +101,28 @@ class RepoRepository:
             {"$set": updates},
         )
         return await self.get_by_id_for_owner(repo_id, owner_id)
+
+    async def acquire_indexing_lock(
+        self,
+        repo_id: str,
+        owner_id: str,
+        selected_branch: str,
+    ) -> dict[str, Any] | None:
+        """Atomically transition repo to `indexing` unless an index job is already running."""
+        return await self._col.find_one_and_update(
+            {
+                "repoId": repo_id,
+                "ownerId": owner_id,
+                "indexingStatus": {"$ne": "indexing"},
+            },
+            {
+                "$set": {
+                    "selectedBranch": selected_branch,
+                    "indexingStatus": "indexing",
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
 
     async def fail_interrupted_indexing(self) -> None:
         """Release repositories stuck in `indexing` after a server restart."""

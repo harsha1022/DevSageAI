@@ -16,6 +16,7 @@ from app.core.exceptions import ExternalServiceError, NotFoundError, ValidationE
 from app.core.logging import get_logger
 from app.ingestion.discovery import (
     IGNORED_DIRS,
+    MANIFEST_FILENAMES,
     classify_supported_file,
     is_generated_filename,
     is_sensitive_filename,
@@ -487,7 +488,12 @@ def _filter_tree_blob_paths(
             continue
 
         _lang, file_kind = classified
-        kind_rank = 0 if file_kind in {"readme", "manifest"} else 1
+        if file_kind == "readme" or filename.lower() in MANIFEST_FILENAMES:
+            kind_rank = 0
+        elif file_kind == "manifest":
+            kind_rank = 1
+        else:
+            kind_rank = 2
         prioritized.append((kind_rank, len(parts), rel_path))
 
     prioritized.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
